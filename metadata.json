@@ -1,0 +1,6 @@
+{
+  "name": "Academic Integrity Pro",
+  "description": "Advanced Plagiarism, Semantic & Cross-Language Similarity, AI Content Signal Analysis, and Citation Verification platform for Vietnamese and English academic research.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
