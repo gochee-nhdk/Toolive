@@ -1,17 +1,25 @@
 import React, { useMemo, useState } from 'react';
-import { ExternalLink, EyeOff } from 'lucide-react';
+import { ExternalLink, EyeOff, Scale } from 'lucide-react';
 import {
   FullScanReport,
   HighlightAnnotation,
   HighlightCategory,
 } from '../types/integrity';
+import { computeTokenLevelDiff } from '../engine/plagiarismEngine';
 import { isSafeDisplayUrl } from '../engine/security';
 import { UiLang } from '../utils/i18n';
+import {
+  localizeAiClassification,
+  localizeCitationStatus,
+  localizeMatchExplanation,
+  localizeSimilarityType,
+} from '../utils/reportLocalization';
 
 interface HighlightViewerProps {
   report: FullScanReport;
   uiLang: UiLang;
   onExcludeSource?: (sourceId: string) => void;
+  onInspectMatch?: (matchId: string) => void;
 }
 
 const CATEGORY_STYLES: Record<HighlightCategory, { bg: string; labelEn: string; labelVi: string; swatch: string }> = {
@@ -47,30 +55,40 @@ const CATEGORY_STYLES: Record<HighlightCategory, { bg: string; labelEn: string; 
   },
 };
 
-function renderDiffTokens(userText: string, sourceText: string) {
-  const sourceWords = new Set(
-    sourceText
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-      .split(/\s+/)
-      .filter((w) => w.length > 2)
-  );
-  const parts = userText.split(/(\s+)/);
-  return parts.map((part, idx) => {
-    const clean = part.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
-    const isHit = clean.length > 2 && sourceWords.has(clean);
-    return (
-      <span
-        key={idx}
-        className={isHit ? 'bg-red-200/80 dark:bg-red-900/70 rounded px-0.5 font-medium' : undefined}
-      >
-        {part}
-      </span>
-    );
+function renderDiffTokens(userText: string, sourceText: string, foldDiacritics = false) {
+  const tokens = computeTokenLevelDiff(userText, sourceText, foldDiacritics);
+  return tokens.map((tok, idx) => {
+    if (tok.status === 'space') return <React.Fragment key={idx}>{tok.text}</React.Fragment>;
+    if (tok.status === 'matched') {
+      return (
+        <span
+          key={idx}
+          className="bg-red-200/80 dark:bg-red-900/70 rounded px-0.5 font-medium"
+        >
+          {tok.text}
+        </span>
+      );
+    }
+    if (tok.status === 'reordered') {
+      return (
+        <span
+          key={idx}
+          className="bg-amber-200/70 dark:bg-amber-900/50 border-b border-dashed border-amber-500 rounded px-0.5"
+        >
+          {tok.text}
+        </span>
+      );
+    }
+    return <span key={idx}>{tok.text}</span>;
   });
 }
 
-export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang, onExcludeSource }) => {
+export const HighlightViewer: React.FC<HighlightViewerProps> = ({
+  report,
+  uiLang,
+  onExcludeSource,
+  onInspectMatch,
+}) => {
   const [activeFilter, setActiveFilter] = useState<'all' | HighlightCategory>('all');
   const [selectedHighlightId, setSelectedHighlightId] = useState<string | null>(
     report.highlights[0]?.id ?? null
@@ -205,7 +223,7 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
             </h3>
             {selectedHighlight && (
               <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                Confidence {selectedHighlight.confidence}%
+                {uiLang === 'vi' ? 'Độ tin cậy' : 'Confidence'} {selectedHighlight.confidence}%
               </span>
             )}
           </div>
@@ -224,7 +242,7 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
                 </div>
                 <div className="text-slate-500 dark:text-slate-400 mt-0.5">
                   {linkedMatch.sourceAuthor} · {linkedMatch.sourceYear} · {linkedMatch.scopeChecked} ·{' '}
-                  {linkedMatch.citationStatus}
+                  {localizeCitationStatus(linkedMatch.citationStatus, uiLang)}
                 </div>
                 {(linkedMatch.sourceDoi || isSafeDisplayUrl(linkedMatch.sourceUrl)) && (
                   <div className="mt-1.5 flex items-center gap-3">
@@ -240,7 +258,7 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-blue-700 dark:text-blue-400 hover:underline"
                       >
-                        Open Source <ExternalLink className="w-3 h-3" />
+                        {uiLang === 'vi' ? 'Mở nguồn' : 'Open Source'} <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
                   </div>
@@ -249,24 +267,32 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
 
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 dark:text-slate-300 border-y border-slate-200 dark:border-slate-800 py-2">
                 <span>
-                  Type: <strong className="uppercase">{linkedMatch.similarityType.replace('_', ' ')}</strong>
+                  {uiLang === 'vi' ? 'Loại:' : 'Type:'}{' '}
+                  <strong>{localizeSimilarityType(linkedMatch.similarityType, uiLang)}</strong>
                 </span>
                 <span>·</span>
                 <span className="tabular-nums">
-                  Match: <strong>{linkedMatch.similarityScore}%</strong> ({linkedMatch.matchedWordCount} words)
+                  {uiLang === 'vi' ? 'Mức trùng:' : 'Match:'} <strong>{linkedMatch.similarityScore}%</strong> (
+                  {linkedMatch.matchedWordCount} {uiLang === 'vi' ? 'từ' : 'words'})
                 </span>
                 <span>·</span>
-                <span>Algorithms: {linkedMatch.algorithmsTriggered.join(', ')}</span>
+                <span>
+                  {uiLang === 'vi' ? 'Thuật toán:' : 'Algorithms:'} {linkedMatch.algorithmsTriggered.join(', ')}
+                </span>
               </div>
 
               {/* Side-by-side comparison */}
               <div className="grid grid-cols-1 gap-2.5">
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mb-1">
-                    {uiLang === 'vi' ? 'Văn bản người dùng (tô đậm từ trùng khớp)' : 'Submitted Passage (overlapping tokens highlighted)'}
+                    {uiLang === 'vi' ? 'Văn bản bản thảo (tô đậm chuỗi LCS trùng khớp)' : 'Submitted Passage (LCS overlapping tokens highlighted)'}
                   </div>
                   <p className="text-slate-800 dark:text-slate-200 leading-relaxed">
-                    {renderDiffTokens(linkedMatch.matchedUserText, linkedMatch.matchedSourceText)}
+                    {renderDiffTokens(
+                      linkedMatch.matchedUserText,
+                      linkedMatch.matchedSourceText,
+                      Boolean(linkedMatch.diacriticNormalizationTriggered)
+                    )}
                   </p>
                 </div>
                 <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
@@ -274,34 +300,76 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
                     {uiLang === 'vi' ? 'Đoạn đối chiếu từ nguồn gốc' : 'Matched Source Passage'}
                   </div>
                   <p className="text-slate-800 dark:text-slate-200 leading-relaxed">
-                    {renderDiffTokens(linkedMatch.matchedSourceText, linkedMatch.matchedUserText)}
+                    {renderDiffTokens(
+                      linkedMatch.matchedSourceText,
+                      linkedMatch.matchedUserText,
+                      Boolean(linkedMatch.diacriticNormalizationTriggered)
+                    )}
                   </p>
                 </div>
               </div>
 
-              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">{linkedMatch.explanation}</p>
-
-              {onExcludeSource && (
-                <button
-                  type="button"
-                  onClick={() => onExcludeSource(linkedMatch.sourceId)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <EyeOff className="w-3.5 h-3.5" />
-                  {uiLang === 'vi' ? 'Loại trừ nguồn này khỏi tỷ lệ hiệu chỉnh' : 'Exclude This Source from Adjusted Score'}
-                </button>
+              {linkedMatch.alignedConceptPairs && linkedMatch.alignedConceptPairs.length > 0 && (
+                <div className="bg-orange-50/70 dark:bg-orange-950/30 border border-orange-200 dark:border-orange-900 rounded-lg p-2.5 space-y-1">
+                  <div className="text-[11px] font-semibold text-orange-900 dark:text-orange-200">
+                    {uiLang === 'vi' ? 'Điểm đối ứng song ngữ EN↔VI:' : 'Bilingual EN↔VI Concept Pairs:'}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    {linkedMatch.alignedConceptPairs.slice(0, 6).map((cp, i) => (
+                      <span
+                        key={i}
+                        className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-orange-200 dark:border-orange-800"
+                      >
+                        {cp.manuscriptTerm} ↔ {cp.sourceTerm}
+                      </span>
+                    ))}
+                  </div>
+                </div>
               )}
+
+              <p className="text-slate-600 dark:text-slate-300 leading-relaxed">
+                {localizeMatchExplanation(linkedMatch, uiLang)}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onInspectMatch && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectMatch(linkedMatch.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium"
+                  >
+                    <Scale className="w-3.5 h-3.5" />
+                    {uiLang === 'vi' ? 'Mở Đối chiếu Song song Chi tiết' : 'Open Side-by-Side Diff'}
+                  </button>
+                )}
+                {onExcludeSource && (
+                  <button
+                    type="button"
+                    onClick={() => onExcludeSource(linkedMatch.sourceId)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" />
+                    {uiLang === 'vi' ? 'Loại trừ nguồn này' : 'Exclude This Source'}
+                  </button>
+                )}
+              </div>
             </div>
           ) : linkedAiSegment ? (
             <div className="space-y-3 text-xs">
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-                Paragraph #{linkedAiSegment.index + 1} · {linkedAiSegment.classification}
+                {uiLang === 'vi' ? 'Đoạn' : 'Paragraph'} #{linkedAiSegment.index + 1} ·{' '}
+                {localizeAiClassification(linkedAiSegment.classification, uiLang)}
               </div>
               <div className="text-slate-500 dark:text-slate-400 tabular-nums">
-                AI Signal Score: {linkedAiSegment.signalScore ?? 'Inconclusive'}/100 (Uncalibrated) · Words: {linkedAiSegment.wordCount}
+                {uiLang === 'vi' ? 'Điểm tín hiệu AI:' : 'AI Signal Score:'}{' '}
+                {linkedAiSegment.signalScore ?? (uiLang === 'vi' ? 'Chưa kết luận' : 'Inconclusive')}/100 (
+                {uiLang === 'vi' ? 'Chưa hiệu chuẩn' : 'Uncalibrated'}) ·{' '}
+                {uiLang === 'vi' ? 'Số từ:' : 'Words:'} {linkedAiSegment.wordCount}
               </div>
               <div className="space-y-1.5">
-                <div className="font-semibold text-slate-700 dark:text-slate-300">Contributing Stylometric Factors</div>
+                <div className="font-semibold text-slate-700 dark:text-slate-300">
+                  {uiLang === 'vi' ? 'Các yếu tố văn phong cấu thành' : 'Contributing Stylometric Factors'}
+                </div>
                 <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
                   {linkedAiSegment.contributingFactors.map((f, idx) => (
                     <li key={idx}>{f}</li>
@@ -310,7 +378,9 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
               </div>
               {linkedAiSegment.falsePositiveAdjustments.length > 0 && (
                 <div className="space-y-1.5 border-t border-slate-200 dark:border-slate-800 pt-2.5">
-                  <div className="font-semibold text-slate-700 dark:text-slate-300">False Positive Safeguards Applied</div>
+                  <div className="font-semibold text-slate-700 dark:text-slate-300">
+                    {uiLang === 'vi' ? 'Cơ chế chống dương tính giả đã áp dụng' : 'False Positive Safeguards Applied'}
+                  </div>
                   <ul className="list-disc pl-4 space-y-1 text-slate-500 dark:text-slate-400">
                     {linkedAiSegment.falsePositiveAdjustments.map((m, idx) => (
                       <li key={idx}>{m}</li>
@@ -323,11 +393,14 @@ export const HighlightViewer: React.FC<HighlightViewerProps> = ({ report, uiLang
             <div className="space-y-3 text-xs">
               <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">{linkedFinding.title}</div>
               <div className="text-slate-500 dark:text-slate-400">
-                Category: {linkedFinding.category.replace(/_/g, ' ')} · Severity: {linkedFinding.severity.toUpperCase()}
+                {uiLang === 'vi' ? 'Nhóm:' : 'Category:'} {linkedFinding.category.replace(/_/g, ' ')} ·{' '}
+                {uiLang === 'vi' ? 'Mức độ:' : 'Severity:'} {linkedFinding.severity.toUpperCase()}
               </div>
               <p className="text-slate-700 dark:text-slate-300 leading-relaxed">{linkedFinding.description}</p>
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
-                <div className="font-semibold text-slate-800 dark:text-slate-200 mb-1">Recommended Action</div>
+                <div className="font-semibold text-slate-800 dark:text-slate-200 mb-1">
+                  {uiLang === 'vi' ? 'Khuyến nghị xử lý' : 'Recommended Action'}
+                </div>
                 <p className="text-slate-600 dark:text-slate-300">{linkedFinding.recommendation}</p>
               </div>
             </div>

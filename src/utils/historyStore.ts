@@ -98,3 +98,99 @@ export function deleteScanFromHistory(scanId: string): StoredScanEntry[] {
 export function clearAllScanHistory(): void {
   localStorage.removeItem(HISTORY_KEY);
 }
+
+export interface PortableAuditBundle {
+  format: 'academic-integrity-pro-audit-bundle';
+  schemaVersion: 1;
+  exportedAt: string;
+  entryCount: number;
+  sha256Checksum: string;
+  entries: StoredScanEntry[];
+}
+
+export async function computeBundleChecksum(entries: StoredScanEntry[]): Promise<string> {
+  const canonical = JSON.stringify(entries);
+  const bytes = new TextEncoder().encode(canonical);
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const hashBuf = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(hashBuf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback deterministic FNV-1a hex if subtle crypto unavailable in non-HTTPS test context
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193);
+  }
+  return `fnv32_${(h >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export async function createPortableAuditBundle(entries: StoredScanEntry[]): Promise<PortableAuditBundle> {
+  const safeEntries = entries.filter((e) => !e.report?.privateScanMode);
+  const sha256Checksum = await computeBundleChecksum(safeEntries);
+  return {
+    format: 'academic-integrity-pro-audit-bundle',
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    entryCount: safeEntries.length,
+    sha256Checksum,
+    entries: safeEntries,
+  };
+}
+
+export async function verifyAndImportPortableBundle(
+  rawJson: string
+): Promise<{ ok: boolean; entries: StoredScanEntry[]; importedCount: number; error?: string }> {
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<PortableAuditBundle>;
+    if (
+      parsed?.format !== 'academic-integrity-pro-audit-bundle' ||
+      parsed?.schemaVersion !== 1 ||
+      !Array.isArray(parsed.entries)
+    ) {
+      return {
+        ok: false,
+        entries: loadScanHistory(),
+        importedCount: 0,
+        error: 'Invalid audit bundle format or unsupported schema version.',
+      };
+    }
+
+    const validEntries = parsed.entries.filter(
+      (e): e is StoredScanEntry =>
+        Boolean(e && typeof e.scanId === 'string' && typeof e.title === 'string' && e.report && e.report.document)
+    );
+
+    if (typeof parsed.sha256Checksum === 'string' && parsed.sha256Checksum.length >= 8) {
+      const expected = await computeBundleChecksum(validEntries);
+      if (expected !== parsed.sha256Checksum) {
+        return {
+          ok: false,
+          entries: loadScanHistory(),
+          importedCount: 0,
+          error: 'Bundle SHA-256 integrity checksum mismatch — file may have been modified or corrupted.',
+        };
+      }
+    }
+
+    const existing = loadScanHistory();
+    const byId = new Map<string, StoredScanEntry>();
+    for (const item of existing) byId.set(item.scanId, item);
+    for (const item of validEntries) byId.set(item.scanId, item);
+    const merged = Array.from(byId.values())
+      .sort((a, b) => new Date(b.savedAt).getTime() - new Date(a.savedAt).getTime())
+      .slice(0, 25);
+
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(merged));
+    return { ok: true, entries: merged, importedCount: validEntries.length };
+  } catch {
+    return {
+      ok: false,
+      entries: loadScanHistory(),
+      importedCount: 0,
+      error: 'Unable to parse audit bundle JSON file.',
+    };
+  }
+}
+

@@ -8,9 +8,11 @@ import {
   semanticScholarClient,
   SemanticScholarError,
 } from './semanticScholarClient';
+import { costGovernance } from './costGovernance';
 
 const REQUEST_TIMEOUT_MS = 6500;
-const DEFAULT_USER_AGENT = 'AcademicIntegrityPro/1.0 (https://academic-integrity-pro.local; mailto:research-integrity@example.org)';
+const DEFAULT_USER_AGENT =
+  'AcademicIntegrityPro/2.0 (Zero-Cost Open-Source; mailto:research-integrity@example.org)';
 
 let cachedAiClient: GoogleGenAI | null = null;
 
@@ -26,7 +28,11 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedAiClient;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = REQUEST_TIMEOUT_MS
+): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -60,10 +66,14 @@ function stripXmlTags(input: string): string {
   return input.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+function normalizeQuery(query: string, maxLen = 160): string {
+  return query.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
 // --- 1. OpenAlex Adapter (Legal Open Scholarly Metadata + Abstracts + Retraction Flag) ---
 export async function searchOpenAlex(query: string, limit = 4): Promise<CandidateSourceDoc[]> {
   const params = new URLSearchParams({
-    search: query.slice(0, 180),
+    search: normalizeQuery(query, 180),
     'per-page': String(limit),
     select: 'id,doi,title,publication_year,authorships,abstract_inverted_index,primary_location,is_retracted',
   });
@@ -102,7 +112,7 @@ export async function searchOpenAlex(query: string, limit = 4): Promise<Candidat
 // --- 2. Crossref Adapter (Legal Open DOI & Bibliographic Search) ---
 export async function searchCrossref(query: string, limit = 4): Promise<CandidateSourceDoc[]> {
   const params = new URLSearchParams({
-    'query.bibliographic': query.slice(0, 180),
+    'query.bibliographic': normalizeQuery(query, 180),
     rows: String(limit),
   });
   if (process.env.CROSSREF_MAILTO) {
@@ -185,7 +195,7 @@ export async function searchArxiv(query: string, limit = 3): Promise<CandidateSo
 // --- 4. Europe PMC / PubMed Adapter ---
 export async function searchEuropePmc(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
   const params = new URLSearchParams({
-    query: query.slice(0, 160),
+    query: normalizeQuery(query, 160),
     format: 'json',
     resultType: 'core',
     pageSize: String(limit),
@@ -214,7 +224,7 @@ export async function searchEuropePmc(query: string, limit = 3): Promise<Candida
 
 // --- 4b. CORE API v3 Adapter (Open Repository Metadata & Abstracts, optional CORE_API_KEY) ---
 export async function searchCore(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
-  const cleanQuery = query.trim().replace(/\s+/g, ' ').slice(0, 180);
+  const cleanQuery = normalizeQuery(query, 180);
   if (!cleanQuery) return [];
   const params = new URLSearchParams({
     q: cleanQuery,
@@ -260,8 +270,258 @@ export async function searchCore(query: string, limit = 3): Promise<CandidateSou
   return docs;
 }
 
-// --- 5. Gemini Google Search Grounding Adapter (Uses gemini-helium + store:false + real url_citation extraction) ---
+// --- 4c. DOAJ v3 Public Search Adapter (Zero-Cost Open Access Journals, no API key required) ---
+export async function searchDoaj(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
+  const cleanQuery = normalizeQuery(query, 140);
+  if (!cleanQuery) return [];
+  const url = `https://doaj.org/api/search/articles/${encodeURIComponent(cleanQuery)}?pageSize=${Math.max(1, Math.min(8, limit))}`;
+  const resp = await fetchWithTimeout(url);
+  if (!resp.ok) throw new Error(`DOAJ HTTP ${resp.status}`);
+  const data = (await resp.json()) as { results?: Array<Record<string, any>> };
+
+  const docs: CandidateSourceDoc[] = [];
+  for (const r of data.results ?? []) {
+    const bib = r.bibjson || {};
+    const title = String(bib.title || 'Untitled DOAJ Article').trim();
+    const abstract = typeof bib.abstract === 'string' ? stripXmlTags(bib.abstract) : '';
+    const authors = (Array.isArray(bib.author) ? bib.author : [])
+      .map((a: any) => a?.name)
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(', ');
+    const doiObj = (Array.isArray(bib.identifier) ? bib.identifier : []).find(
+      (id: any) => String(id?.type || '').toLowerCase() === 'doi'
+    );
+    const doi = typeof doiObj?.id === 'string' ? doiObj.id.replace(/^https?:\/\/doi\.org\//i, '') : undefined;
+    const linkObj = (Array.isArray(bib.link) ? bib.link : []).find((l: any) => l?.url);
+    docs.push({
+      id: `doaj_${String(r.id || doi || Math.random()).replace(/[^a-zA-Z0-9]/g, '_')}`,
+      title,
+      author: authors || 'Unknown Author',
+      year: bib.year ? String(bib.year) : 'N/A',
+      doi,
+      url: linkObj?.url || (doi ? `https://doi.org/${doi}` : undefined),
+      text: abstract ? `${title}. ${abstract}` : title,
+      provider: 'doaj',
+      scopeChecked: abstract ? 'Abstract & Metadata' : 'Metadata Only',
+    });
+  }
+  return docs;
+}
+
+// --- 4d. Zenodo Open Repository API Adapter (CERN, Zero-Cost, no API key required) ---
+export async function searchZenodo(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
+  const cleanQuery = normalizeQuery(query, 140);
+  if (!cleanQuery) return [];
+  const params = new URLSearchParams({
+    q: cleanQuery,
+    size: String(Math.max(1, Math.min(8, limit))),
+  });
+  const resp = await fetchWithTimeout(`https://zenodo.org/api/records?${params.toString()}`);
+  if (!resp.ok) throw new Error(`Zenodo HTTP ${resp.status}`);
+  const data = (await resp.json()) as { hits?: { hits?: Array<Record<string, any>> } };
+
+  const docs: CandidateSourceDoc[] = [];
+  for (const hit of data.hits?.hits ?? []) {
+    const meta = hit.metadata || {};
+    const title = String(meta.title || 'Untitled Zenodo Record').trim();
+    const abstract = typeof meta.description === 'string' ? stripXmlTags(meta.description) : '';
+    const authors = (Array.isArray(meta.creators) ? meta.creators : [])
+      .map((c: any) => c?.name)
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(', ');
+    const year = typeof meta.publication_date === 'string' ? meta.publication_date.slice(0, 4) : 'N/A';
+    const doi = typeof hit.doi === 'string' ? hit.doi : typeof meta.doi === 'string' ? meta.doi : undefined;
+    docs.push({
+      id: `zenodo_${String(hit.id || doi || Math.random()).replace(/[^a-zA-Z0-9]/g, '_')}`,
+      title,
+      author: authors || 'Zenodo Contributor',
+      year,
+      doi,
+      url: hit.links?.self_html || (doi ? `https://doi.org/${doi}` : undefined),
+      text: abstract ? `${title}. ${abstract.slice(0, 1800)}` : title,
+      provider: 'zenodo',
+      scopeChecked: abstract ? 'Abstract & Metadata' : 'Metadata Only',
+    });
+  }
+  return docs;
+}
+
+// --- 4e. HAL Open Science API Adapter (French & International Open Archives, Zero-Cost) ---
+export async function searchHal(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
+  const cleanQuery = normalizeQuery(query, 140);
+  if (!cleanQuery) return [];
+  const params = new URLSearchParams({
+    q: cleanQuery,
+    rows: String(Math.max(1, Math.min(8, limit))),
+    wt: 'json',
+    fl: 'docid,title_s,abstract_s,authFullName_s,producedDateY_i,doiId_s,uri_s',
+  });
+  const resp = await fetchWithTimeout(`https://api.archives-ouvertes.fr/search/?${params.toString()}`);
+  if (!resp.ok) throw new Error(`HAL HTTP ${resp.status}`);
+  const data = (await resp.json()) as { response?: { docs?: Array<Record<string, any>> } };
+
+  const docs: CandidateSourceDoc[] = [];
+  for (const r of data.response?.docs ?? []) {
+    const title = Array.isArray(r.title_s) ? String(r.title_s[0] || '') : String(r.title_s || 'Untitled HAL Record');
+    const abstract = Array.isArray(r.abstract_s)
+      ? stripXmlTags(String(r.abstract_s[0] || ''))
+      : typeof r.abstract_s === 'string'
+      ? stripXmlTags(r.abstract_s)
+      : '';
+    const authors = (Array.isArray(r.authFullName_s) ? r.authFullName_s : []).slice(0, 4).join(', ');
+    docs.push({
+      id: `hal_${String(r.docid || Math.random()).replace(/[^a-zA-Z0-9]/g, '_')}`,
+      title: title || 'Untitled HAL Record',
+      author: authors || 'HAL Author',
+      year: r.producedDateY_i ? String(r.producedDateY_i) : 'N/A',
+      doi: typeof r.doiId_s === 'string' ? r.doiId_s : undefined,
+      url: typeof r.uri_s === 'string' ? r.uri_s : undefined,
+      text: abstract ? `${title}. ${abstract.slice(0, 1800)}` : title,
+      provider: 'hal',
+      scopeChecked: abstract ? 'Abstract & Metadata' : 'Metadata Only',
+    });
+  }
+  return docs;
+}
+
+// --- 4f. OpenAIRE Graph Public API Adapter (Zero-Cost European & Global Open Science) ---
+export async function searchOpenAire(query: string, limit = 3): Promise<CandidateSourceDoc[]> {
+  const cleanQuery = normalizeQuery(query, 130);
+  if (!cleanQuery) return [];
+  const params = new URLSearchParams({
+    keywords: cleanQuery,
+    size: String(Math.max(1, Math.min(6, limit))),
+    format: 'json',
+  });
+  const resp = await fetchWithTimeout(`https://api.openaire.eu/search/publications?${params.toString()}`);
+  if (!resp.ok) throw new Error(`OpenAIRE HTTP ${resp.status}`);
+  const data = (await resp.json()) as { response?: { results?: { result?: Array<Record<string, any>> } } };
+
+  const docs: CandidateSourceDoc[] = [];
+  const items = data.response?.results?.result ?? [];
+  for (const item of items) {
+    const entity = item?.metadata?.['oaf:entity']?.['oaf:result'];
+    if (!entity) continue;
+    const rawTitle = Array.isArray(entity.title) ? entity.title[0]?.$ : entity.title?.$;
+    const title = rawTitle ? stripXmlTags(String(rawTitle)) : 'Untitled OpenAIRE Publication';
+    const rawDesc = Array.isArray(entity.description) ? entity.description[0]?.$ : entity.description?.$;
+    const abstract = rawDesc ? stripXmlTags(String(rawDesc)) : '';
+    const rawCreators = Array.isArray(entity.creator)
+      ? entity.creator
+      : entity.creator
+      ? [entity.creator]
+      : [];
+    const authors = rawCreators
+      .map((c: any) => c?.$)
+      .filter(Boolean)
+      .slice(0, 4)
+      .join(', ');
+    const dateVal = entity.dateofacceptance?.$;
+    const year = typeof dateVal === 'string' && /^\d{4}/.test(dateVal) ? dateVal.slice(0, 4) : 'N/A';
+    const pids = Array.isArray(entity.pid) ? entity.pid : entity.pid ? [entity.pid] : [];
+    const doiPid = pids.find((p: any) => String(p?.['@classid'] || '').toLowerCase() === 'doi');
+    const doi = typeof doiPid?.$ === 'string' ? doiPid.$ : undefined;
+    docs.push({
+      id: `openaire_${String(item?.header?.['dri:objIdentifier']?.$ || doi || Math.random()).replace(/[^a-zA-Z0-9]/g, '_')}`,
+      title,
+      author: authors || 'OpenAIRE Author',
+      year,
+      doi,
+      url: doi ? `https://doi.org/${doi}` : undefined,
+      text: abstract ? `${title}. ${abstract.slice(0, 1800)}` : title,
+      provider: 'openaire',
+      scopeChecked: abstract ? 'Abstract & Metadata' : 'Metadata Only',
+    });
+  }
+  return docs;
+}
+
+// --- 4g. Wikimedia / Wikipedia Public API Adapter (VI & EN Open Encyclopedia, Zero-Cost) ---
+export async function searchWikipedia(
+  query: string,
+  lang: 'vi' | 'en',
+  limit = 3
+): Promise<CandidateSourceDoc[]> {
+  const cleanQuery = normalizeQuery(query, 120);
+  if (!cleanQuery) return [];
+  const params = new URLSearchParams({
+    action: 'query',
+    generator: 'search',
+    gsrsearch: cleanQuery,
+    gsrlimit: String(Math.max(1, Math.min(5, limit))),
+    prop: 'extracts|info',
+    exintro: '1',
+    explaintext: '1',
+    exchars: '1200',
+    inprop: 'url',
+    format: 'json',
+    utf8: '1',
+  });
+  const resp = await fetchWithTimeout(`https://${lang}.wikipedia.org/w/api.php?${params.toString()}`);
+  if (!resp.ok) throw new Error(`Wikipedia (${lang}) HTTP ${resp.status}`);
+  const data = (await resp.json()) as { query?: { pages?: Record<string, Record<string, any>> } };
+
+  const docs: CandidateSourceDoc[] = [];
+  const pages = Object.values(data.query?.pages ?? {});
+  for (const p of pages) {
+    const title = String(p.title || '').trim();
+    const extract = typeof p.extract === 'string' ? p.extract.trim() : '';
+    if (!title || extract.length < 30) continue;
+    docs.push({
+      id: `wiki_${lang}_${String(p.pageid || Math.random()).replace(/[^a-zA-Z0-9]/g, '_')}`,
+      title: `${title} (Wikipedia ${lang.toUpperCase()})`,
+      author: 'Wikipedia Contributors (CC BY-SA 4.0)',
+      year: 'N/A',
+      url: typeof p.fullurl === 'string' ? p.fullurl : `https://${lang}.wikipedia.org/?curid=${p.pageid}`,
+      text: `${title}. ${extract}`,
+      provider: lang === 'vi' ? 'wikipedia_vi' : 'wikipedia_en',
+      scopeChecked: 'Open Encyclopedia (Wikipedia)',
+    });
+  }
+  return docs;
+}
+
+// --- 4h. Unpaywall Open-Access DOI Lookup (Zero-Cost Public API) ---
+export async function lookupUnpaywallDoi(doi: string): Promise<ExternalReferenceLookup | null> {
+  const gate = costGovernance.authorizeRequest('unpaywall', 'doi_oa_lookup');
+  if (!gate.allowed) return null;
+  const email = process.env.UNPAYWALL_EMAIL?.trim() || 'academic-integrity-pro@example.org';
+  const cleanDoi = doi.trim().replace(/^https?:\/\/doi\.org\//i, '');
+  if (!cleanDoi) return null;
+  try {
+    const resp = await fetchWithTimeout(
+      `https://api.unpaywall.org/v2/${encodeURIComponent(cleanDoi)}?email=${encodeURIComponent(email)}`
+    );
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as Record<string, any>;
+    if (!data.title) return null;
+    const authors = (Array.isArray(data.z_authors) ? data.z_authors : [])
+      .map((a: any) => [a?.given, a?.family].filter(Boolean).join(' '))
+      .filter(Boolean);
+    return {
+      found: true,
+      provider: 'unpaywall',
+      title: String(data.title),
+      authors,
+      year: data.year ? String(data.year) : undefined,
+      journal: typeof data.journal_name === 'string' ? data.journal_name : undefined,
+      doi: data.doi || cleanDoi,
+      url: data.best_oa_location?.url || data.doi_url || `https://doi.org/${cleanDoi}`,
+      isRetracted: Boolean(data.is_retracted),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// --- 5. Gemini Google Search Grounding Adapter (HARD-BLOCKED under Zero-Cost Policy) ---
 export async function searchWithGeminiGrounding(queryExcerpts: string[]): Promise<CandidateSourceDoc[]> {
+  const gate = costGovernance.authorizeRequest('google_search_grounding', 'grounded_web_search');
+  if (!gate.allowed) {
+    return [];
+  }
   const ai = getGeminiClient();
   if (!ai || queryExcerpts.length === 0) return [];
 
@@ -311,16 +571,19 @@ export async function searchWithGeminiGrounding(queryExcerpts: string[]): Promis
   return docs;
 }
 
-// --- 6. Gemini Multimodal Embeddings (gemini-embedding-2 via ai.models.embedContent) ---
+// --- 6. Gemini Multimodal Embeddings (HARD-BLOCKED under Zero-Cost Policy; replaced by Local Vectorizer) ---
 export async function computeGeminiEmbeddings(texts: string[]): Promise<Map<string, number[]>> {
   const map = new Map<string, number[]>();
+  const gate = costGovernance.authorizeRequest('gemini_embeddings', 'cloud_embedding');
+  if (!gate.allowed) {
+    return map;
+  }
   const ai = getGeminiClient();
   if (!ai || texts.length === 0) return map;
 
   const uniqueTexts = Array.from(new Set(texts.map((t) => t.trim()).filter((t) => t.length >= 20))).slice(0, 32);
   if (uniqueTexts.length === 0) return map;
 
-  // Batch into groups of 16 to avoid oversized requests
   for (let i = 0; i < uniqueTexts.length; i += 16) {
     const batch = uniqueTexts.slice(i, i + 16);
     const result = await ai.models.embedContent({
@@ -338,11 +601,20 @@ export async function computeGeminiEmbeddings(texts: string[]): Promise<Map<stri
   return map;
 }
 
-// --- 7. Gemini Secondary Discourse & Integrity Reviewer (Never single-prompt plagiarism/AI percentage!) ---
+// --- 7. Gemini Secondary Discourse Reviewer (HARD-BLOCKED under Zero-Cost Policy) ---
 export async function runGeminiDiscourseReview(
   textExcerpt: string,
   language: string
-): Promise<{ used: boolean; observations: string[]; agreesWithStylometrics: boolean; signalDirection: 'human' | 'mixed' | 'ai' }> {
+): Promise<{
+  used: boolean;
+  observations: string[];
+  agreesWithStylometrics: boolean;
+  signalDirection: 'human' | 'mixed' | 'ai';
+}> {
+  const gate = costGovernance.authorizeRequest('gemini_discourse', 'cloud_discourse_review');
+  if (!gate.allowed) {
+    return { used: false, observations: [], agreesWithStylometrics: true, signalDirection: 'mixed' };
+  }
   const ai = getGeminiClient();
   if (!ai) {
     return { used: false, observations: [], agreesWithStylometrics: true, signalDirection: 'mixed' };
@@ -387,8 +659,14 @@ export async function runGeminiDiscourseReview(
   };
 }
 
-// --- 8. Gemini Multimodal OCR for Scanned / Image-Only PDFs ---
+// --- 8. Gemini Multimodal OCR (HARD-BLOCKED under Zero-Cost Policy) ---
 export async function ocrScannedPdfWithGemini(pdfBase64: string): Promise<string> {
+  const gate = costGovernance.authorizeRequest('gemini_ocr', 'cloud_pdf_ocr');
+  if (!gate.allowed) {
+    throw new Error(
+      `Zero-Cost Guard blocked cloud PDF OCR (${gate.reason}). Please run local OCR or paste text directly to maintain $0.00 API cost.`
+    );
+  }
   const ai = getGeminiClient();
   if (!ai) {
     throw new Error('GEMINI_API_KEY is not configured on the server for OCR fallback.');
@@ -414,48 +692,65 @@ export async function ocrScannedPdfWithGemini(pdfBase64: string): Promise<string
   return interaction.output_text?.trim() || '';
 }
 
-// --- 9. Reference Metadata Verification (Crossref DOI -> Crossref Search -> OpenAlex -> Europe PMC) ---
+// --- 9. Reference Metadata Verification (Crossref DOI -> Unpaywall DOI -> OpenAlex) ---
 export async function verifyReferenceExternally(ref: ParsedReference): Promise<ExternalReferenceLookup> {
   // 1. Direct DOI lookup on Crossref
   if (ref.doi) {
-    try {
-      const resp = await fetchWithTimeout(
-        `https://api.crossref.org/works/${encodeURIComponent(ref.doi)}`
-      );
-      if (resp.ok) {
-        const data = (await resp.json()) as { message?: Record<string, any> };
-        const m = data.message;
-        if (m) {
-          const isRetracted = Boolean(
-            (m['update-to'] ?? []).some((u: any) => String(u.type || '').toLowerCase().includes('retract')) ||
-              String(m.title?.[0] || '').toLowerCase().startsWith('retracted:')
-          );
-          const authors = (m.author ?? [])
-            .map((a: any) => [a.given, a.family].filter(Boolean).join(' '))
-            .filter(Boolean);
-          const year =
-            m.published?.['date-parts']?.[0]?.[0] ||
-            m['published-print']?.['date-parts']?.[0]?.[0] ||
-            m['published-online']?.['date-parts']?.[0]?.[0];
-          return {
-            found: true,
-            provider: 'crossref',
-            title: Array.isArray(m.title) ? m.title[0] : m.title,
-            authors,
-            year: year ? String(year) : undefined,
-            journal: Array.isArray(m['container-title']) ? m['container-title'][0] : undefined,
-            doi: m.DOI,
-            url: m.URL || `https://doi.org/${m.DOI}`,
-            isRetracted,
-          };
+    const crGate = costGovernance.authorizeRequest('crossref', 'doi_verify');
+    if (crGate.allowed) {
+      try {
+        const resp = await fetchWithTimeout(
+          `https://api.crossref.org/works/${encodeURIComponent(ref.doi)}`
+        );
+        if (resp.ok) {
+          const data = (await resp.json()) as { message?: Record<string, any> };
+          const m = data.message;
+          if (m) {
+            const isRetracted = Boolean(
+              (m['update-to'] ?? []).some((u: any) => String(u.type || '').toLowerCase().includes('retract')) ||
+                String(m.title?.[0] || '').toLowerCase().startsWith('retracted:')
+            );
+            const authors = (m.author ?? [])
+              .map((a: any) => [a.given, a.family].filter(Boolean).join(' '))
+              .filter(Boolean);
+            const year =
+              m.published?.['date-parts']?.[0]?.[0] ||
+              m['published-print']?.['date-parts']?.[0]?.[0] ||
+              m['published-online']?.['date-parts']?.[0]?.[0];
+            return {
+              found: true,
+              provider: 'crossref',
+              title: Array.isArray(m.title) ? m.title[0] : m.title,
+              authors,
+              year: year ? String(year) : undefined,
+              journal: Array.isArray(m['container-title']) ? m['container-title'][0] : undefined,
+              doi: m.DOI,
+              url: m.URL || `https://doi.org/${m.DOI}`,
+              isRetracted,
+            };
+          }
         }
+      } catch {
+        // Fall through to Unpaywall / OpenAlex
       }
-    } catch {
-      // Fall through to OpenAlex / bibliographic search
+    }
+
+    // 1b. Free Open-Access DOI verification via Unpaywall
+    const unpaywallHit = await lookupUnpaywallDoi(ref.doi);
+    if (unpaywallHit && unpaywallHit.found) {
+      return unpaywallHit;
     }
   }
 
   // 2. Bibliographic search via OpenAlex (gives clean retraction flag too)
+  const oaGate = costGovernance.authorizeRequest('openalex', 'bib_verify');
+  if (!oaGate.allowed) {
+    return {
+      found: false,
+      inaccessible: true,
+      note: `Zero-Cost Quota Guard paused external lookup: ${oaGate.reason}`,
+    };
+  }
   const searchQuery = [ref.title, ref.authors[0], ref.year].filter(Boolean).join(' ').trim() || ref.rawText.slice(0, 140);
   try {
     const params = new URLSearchParams({
@@ -504,8 +799,7 @@ export interface BatchReferenceVerifyDeps {
 /**
  * Batch Reference Verification:
  * Uses Semantic Scholar POST /graph/v1/paper/batch (Dual-Mode Public / x-api-key) for all DOI/arXiv references
- * in a single batched call, then gracefully falls back to Crossref + OpenAlex for any unresolved,
- * non-DOI, rate-limited, or circuit-open references.
+ * in a single batched call (gated by Cost Governance), then gracefully falls back to Crossref + Unpaywall + OpenAlex.
  */
 export async function verifyReferencesBatchExternally(
   refs: ParsedReference[],
@@ -538,11 +832,13 @@ export async function verifyReferencesBatchExternally(
 
   let s2BatchMap = new Map<string, ExternalReferenceLookup>();
   if (batchIds.length > 0) {
-    try {
-      s2BatchMap = await s2.batchLookupPapers(batchIds);
-    } catch {
-      // Graceful degradation: S2 rate-limited/circuit-open/unavailable -> fallback to Crossref & OpenAlex below
-      s2BatchMap = new Map();
+    const s2Gate = costGovernance.authorizeRequest('semantic_scholar', 'batch_ref_verify');
+    if (s2Gate.allowed) {
+      try {
+        s2BatchMap = await s2.batchLookupPapers(batchIds);
+      } catch {
+        s2BatchMap = new Map();
+      }
     }
   }
 
@@ -581,6 +877,12 @@ export interface ProviderRetrievalDeps {
   searchCoreFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
   searchArxivFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
   searchEuropePmcFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchDoajFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchZenodoFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchHalFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchOpenAireFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchWikipediaViFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
+  searchWikipediaEnFn?: (query: string, limit?: number) => Promise<CandidateSourceDoc[]>;
   searchGeminiGroundingFn?: (queries: string[]) => Promise<CandidateSourceDoc[]>;
 }
 
@@ -617,6 +919,12 @@ export async function retrieveExternalSourcesForDocument(
   const coreFn = deps.searchCoreFn ?? searchCore;
   const arxivFn = deps.searchArxivFn ?? searchArxiv;
   const europePmcFn = deps.searchEuropePmcFn ?? searchEuropePmc;
+  const doajFn = deps.searchDoajFn ?? searchDoaj;
+  const zenodoFn = deps.searchZenodoFn ?? searchZenodo;
+  const halFn = deps.searchHalFn ?? searchHal;
+  const openAireFn = deps.searchOpenAireFn ?? searchOpenAire;
+  const wikiViFn = deps.searchWikipediaViFn ?? ((q: string, l?: number) => searchWikipedia(q, 'vi', l));
+  const wikiEnFn = deps.searchWikipediaEnFn ?? ((q: string, l?: number) => searchWikipedia(q, 'en', l));
   const groundingFn = deps.searchGeminiGroundingFn ?? searchWithGeminiGrounding;
 
   const candidates: CandidateSourceDoc[] = [];
@@ -628,7 +936,9 @@ export async function retrieveExternalSourcesForDocument(
     note?: string;
   }> = [];
 
-  const externalProviders = enabledSources.filter((s) => s !== 'user_corpus');
+  const externalProviders = enabledSources.filter(
+    (s) => s !== 'user_corpus' && s !== 'local_repository' && s !== 'unpaywall'
+  );
   const maxQueries = scanMode === 'quick' ? 1 : scanMode === 'deep' ? 2 : 3;
   const activeQueries = queries.slice(0, maxQueries);
 
@@ -647,6 +957,18 @@ export async function retrieveExternalSourcesForDocument(
       for (const q of activeQueries) retrieved.push(...(await arxivFn(q, 2)));
     } else if (provider === 'europe_pmc') {
       for (const q of activeQueries) retrieved.push(...(await europePmcFn(q, 2)));
+    } else if (provider === 'doaj') {
+      for (const q of activeQueries) retrieved.push(...(await doajFn(q, 3)));
+    } else if (provider === 'zenodo') {
+      for (const q of activeQueries) retrieved.push(...(await zenodoFn(q, 2)));
+    } else if (provider === 'hal') {
+      for (const q of activeQueries) retrieved.push(...(await halFn(q, 2)));
+    } else if (provider === 'openaire') {
+      for (const q of activeQueries) retrieved.push(...(await openAireFn(q, 2)));
+    } else if (provider === 'wikipedia_vi') {
+      for (const q of activeQueries) retrieved.push(...(await wikiViFn(q, 2)));
+    } else if (provider === 'wikipedia_en') {
+      for (const q of activeQueries) retrieved.push(...(await wikiEnFn(q, 2)));
     } else if (provider === 'semantic_scholar') {
       for (const q of activeQueries) retrieved.push(...(await s2.searchPapers(q, 3)));
     } else if (provider === 'google_search_grounding') {
@@ -676,13 +998,15 @@ export async function retrieveExternalSourcesForDocument(
       continue;
     }
 
-    if (provider === 'doaj') {
+    // Strict Zero-Cost Governance Pre-Flight Check BEFORE dispatching any external HTTP request
+    const gate = costGovernance.authorizeRequest(provider, 'source_retrieval');
+    if (!gate.allowed) {
       statuses.push({
         provider,
         status: 'rate_limited',
         resultsRetrieved: 0,
-        scope: 'Metadata & Abstract (Optional Provider)',
-        note: 'DOAJ connector not enabled in this runtime; OpenAlex, Crossref, Semantic Scholar, and CORE cover open-access scholarly metadata.',
+        scope: `Blocked by Zero-Cost Guard (${gate.guardStatus})`,
+        note: gate.reason,
       });
       continue;
     }
@@ -692,7 +1016,7 @@ export async function retrieveExternalSourcesForDocument(
       candidates.push(...deduped);
       checkedProviders.add(provider);
 
-      let scope = 'Open Metadata & Abstracts';
+      let scope = 'Open Metadata & Abstracts (Free Public API)';
       let note: string | undefined;
       if (provider === 'google_search_grounding') {
         scope = 'Web Snippets (Google Search Grounded)';
@@ -708,6 +1032,16 @@ export async function retrieveExternalSourcesForDocument(
             : 'Public Mode active (unauthenticated Graph API v1; optional SEMANTIC_SCHOLAR_API_KEY not set).';
       } else if (provider === 'core') {
         scope = 'Open Repository Metadata & Abstracts (CORE)';
+      } else if (provider === 'doaj') {
+        scope = 'Open Access Journals Metadata & Abstracts (DOAJ v3)';
+      } else if (provider === 'zenodo') {
+        scope = 'Open Science Preprints & Papers (CERN Zenodo)';
+      } else if (provider === 'hal') {
+        scope = 'Open Archives Abstracts & Metadata (HAL)';
+      } else if (provider === 'openaire') {
+        scope = 'European & Global Open Research Graph (OpenAIRE)';
+      } else if (provider === 'wikipedia_vi' || provider === 'wikipedia_en') {
+        scope = `Open Encyclopedia Excerpts (${provider === 'wikipedia_vi' ? 'Wikipedia VI' : 'Wikipedia EN'}, CC BY-SA 4.0)`;
       }
 
       statuses.push({
@@ -747,8 +1081,18 @@ export async function retrieveExternalSourcesForDocument(
     const fallbackChain: SourceProviderId[] = ['crossref', 'openalex', 'core'];
     for (const fb of fallbackChain) {
       if (checkedProviders.has(fb)) continue;
-      // Avoid duplicate status entry if the fallback provider was already attempted and failed
       if (statuses.some((s) => s.provider === fb)) continue;
+      const fbGate = costGovernance.authorizeRequest(fb, 'fallback_retrieval');
+      if (!fbGate.allowed) {
+        statuses.push({
+          provider: fb,
+          status: 'rate_limited',
+          resultsRetrieved: 0,
+          scope: `Fallback paused by Zero-Cost Guard (${fbGate.guardStatus})`,
+          note: fbGate.reason,
+        });
+        continue;
+      }
       try {
         const deduped = await runProviderQueries(fb);
         candidates.push(...deduped);

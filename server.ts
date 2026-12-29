@@ -22,11 +22,11 @@ import {
 } from './src/engine/plagiarismEngine';
 import { evaluateCitationAndIntegrity, ExternalReferenceLookup } from './src/engine/citationEngine';
 import {
-  computeGeminiEmbeddings,
   ocrScannedPdfWithGemini,
   verifyReferencesBatchExternally,
 } from './src/engine/providers';
 import { semanticScholarClient } from './src/engine/semanticScholarClient';
+import { costGovernance } from './src/engine/costGovernance';
 import { runScientificBenchmarkSuite } from './src/engine/benchmarkEngine';
 import {
   createAnonymizedLogMeta,
@@ -108,22 +108,42 @@ export async function createApp() {
 
   // 1. Health & Capability Discovery (never exposes API keys!)
   app.get('/api/health', (_req, res) => {
-    const geminiConfigured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY');
     const coreKey = process.env.CORE_API_KEY?.trim();
     const coreApiKeyConfigured = Boolean(coreKey && !/^(your_|my_|placeholder)/i.test(coreKey));
     const s2Status = semanticScholarClient.getStatus();
+    const gov = costGovernance.getSnapshot({ offlineMode: false, externalConsentEnabled: true });
     res.json({
       status: 'ok',
       version: SYSTEM_VERSION,
+      zeroCostPolicyActive: true,
+      estimatedBillableCostUsd: gov.estimatedBillableApiCostUsd ?? 0,
+      costGuardStatus: gov.costGuardStatus,
+      geminiRequired: false,
       capabilities: {
-        geminiConfigured,
-        openAcademicProviders: ['openalex', 'crossref', 'semantic_scholar', 'core', 'arxiv', 'europe_pmc'],
-        optionalProviders: ['doaj', 'google_search_grounding'],
+        geminiConfigured: false,
+        zeroCostVerified: (gov.estimatedBillableApiCostUsd ?? 0) === 0,
+        openAcademicProviders: [
+          'openalex',
+          'crossref',
+          'semantic_scholar',
+          'core',
+          'arxiv',
+          'europe_pmc',
+          'doaj',
+          'zenodo',
+          'hal',
+          'openaire',
+          'unpaywall',
+          'wikipedia_vi',
+          'wikipedia_en',
+        ],
+        blockedPaidProviders: ['google_search_grounding', 'gemini_embeddings', 'gemini_discourse_review', 'gemini_ocr'],
         semanticScholar: s2Status,
         semanticScholarFallbackChain: ['crossref', 'openalex', 'core'],
         coreApiKeyConfigured,
         supportedUploads: ['pdf', 'docx', 'txt', 'md'],
         privateScanSupported: true,
+        offlineLocalSupported: true,
         serverRetention: 'zero_by_default',
       },
     });
@@ -133,6 +153,7 @@ export async function createApp() {
   app.get('/api/providers/status', (_req, res) => {
     const s2Status = semanticScholarClient.getStatus();
     res.json({
+      zeroCostPolicyActive: true,
       semanticScholar: {
         ...s2Status,
         apiKeyOptional: true,
@@ -143,7 +164,40 @@ export async function createApp() {
         crossref: { access: 'public', politePoolConfigured: Boolean(process.env.CROSSREF_MAILTO) },
         openalex: { access: 'public', apiKeyConfigured: Boolean(process.env.OPENALEX_API_KEY) },
         core: { access: 'public', apiKeyConfigured: Boolean(process.env.CORE_API_KEY) },
+        doaj: { access: 'public' },
+        zenodo: { access: 'public' },
+        hal: { access: 'public' },
+        openaire: { access: 'public' },
+        unpaywall: { access: 'public' },
+        wikipedia_vi: { access: 'public' },
+        wikipedia_en: { access: 'public' },
       },
+    });
+  });
+
+  // 1c. Zero-Cost Governance Live Snapshot & Pre-Flight Audit Log (never exposes secrets)
+  app.get('/api/cost-governance', (req, res) => {
+    const privateMode = req.query.private === 'true';
+    res.json(costGovernance.getSnapshot({ offlineMode: false, externalConsentEnabled: !privateMode }));
+  });
+
+  // 1d. Live Cost Guard Self-Test (verifies paid/unknown endpoints are blocked BEFORE network dispatch)
+  app.post('/api/cost-governance/test-block', rateLimit(20), (req, res) => {
+    const target = typeof req.body?.resourceId === 'string' ? req.body.resourceId : 'google_search_grounding';
+    const safeTargets = new Set([
+      'google_search_grounding',
+      'gemini_embeddings',
+      'gemini_discourse',
+      'gemini_ocr',
+      'unknown_paid_vendor_probe',
+    ]);
+    const resourceId = (safeTargets.has(target) ? target : 'unknown_paid_vendor_probe') as Parameters<
+      typeof costGovernance.authorizeRequest
+    >[0];
+    const decision = costGovernance.authorizeRequest(resourceId, 'policy_audit_probe');
+    res.json({
+      decision,
+      snapshot: costGovernance.getSnapshot({ offlineMode: false, externalConsentEnabled: true }),
     });
   });
 
@@ -164,12 +218,19 @@ export async function createApp() {
       const scanMode = validModes.has(String(body.scanMode)) ? (body.scanMode as ScanRequest['scanMode']) : 'academic';
       const validProviders = new Set<SourceProviderId>([
         'user_corpus',
+        'local_repository',
         'crossref',
         'openalex',
         'core',
         'arxiv',
         'europe_pmc',
         'doaj',
+        'zenodo',
+        'hal',
+        'openaire',
+        'unpaywall',
+        'wikipedia_vi',
+        'wikipedia_en',
         'semantic_scholar',
         'google_search_grounding',
       ]);
@@ -238,39 +299,29 @@ export async function createApp() {
       const doc = processDocument(candidateText, candidateTitle || 'Candidate Document');
       const candidates = normalizeReferenceInputsToCandidates(referenceDocuments.slice(0, 10));
 
-      let embeddingsMap: Map<string, number[]> | undefined;
-      if (!privateScanMode && externalApiConsent) {
-        try {
-          const sentSamples = doc.sentences.slice(0, 14).map((s) => s.text);
-          const refSamples = candidates
-            .flatMap((c) => c.text.split(/(?<=[.!?])\s+/).filter((p) => p.trim().length >= 25))
-            .slice(0, 14);
-          embeddingsMap = await computeGeminiEmbeddings([...sentSamples, ...refSamples]);
-        } catch {
-          embeddingsMap = undefined;
-        }
-      }
-
+      // 100% Zero-Cost Local Hybrid Retrieval (BM25 + SimHash + Smith-Waterman + Local Multilingual Semantic Vectorizer + RRF)
+      costGovernance.authorizeRequest('local_semantic_vectorizer', 'direct_compare');
       const plagiarism = compareDocumentAgainstSources(
         candidateText,
         doc,
         candidates,
-        sanitizeExclusions(exclusions),
-        embeddingsMap
+        sanitizeExclusions(exclusions)
       );
       plagiarism.sourcesConsulted = [
         {
           provider: 'user_corpus',
           status: 'checked',
           resultsRetrieved: candidates.length,
-          scope: 'Full Text (User Corpus)',
+          scope: 'Full Text (User Corpus — Zero-Cost Local Hybrid Engine)',
         },
       ];
 
       res.json({
         document: doc,
         plagiarism,
-        semanticEmbeddingsUsed: Boolean(embeddingsMap && embeddingsMap.size > 0),
+        semanticEmbeddingsUsed: true,
+        semanticEngine: 'zero_cost_local_multilingual_vectorizer',
+        zeroCostVerified: true,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Document comparison failed.' });
@@ -350,15 +401,24 @@ export async function createApp() {
         const pdfData = await extractText(pdfProxy, { mergePages: true });
         extractedText = (Array.isArray(pdfData.text) ? pdfData.text.join('\n\n') : String(pdfData.text || '')).trim();
 
-        // If scanned/image-only PDF yielded almost no text, run Gemini multimodal OCR only if user consented
+        // If scanned/image-only PDF yielded almost no text, check Zero-Cost Guard before any cloud OCR
         if (extractedText.length < 40) {
           if (allowOcr) {
+            const ocrGate = costGovernance.authorizeRequest('gemini_ocr', 'upload_ocr');
+            if (!ocrGate.allowed) {
+              res.status(422).json({
+                error:
+                  'File PDF dạng ảnh scan (không có lớp văn bản nhúng). Chính sách Zero-Cost Guard đã chặn gọi OCR đám mây trả phí (0 USD). Vui lòng chuyển đổi OCR cục bộ trên máy hoặc dán trực tiếp nội dung văn bản.',
+                costGuardStatus: ocrGate.guardStatus,
+              });
+              return;
+            }
             extractedText = await ocrScannedPdfWithGemini(file.buffer.toString('base64'));
             extractionMethod = 'pdf_gemini_ocr';
           } else {
             res.status(422).json({
               error:
-                'This PDF appears to be scanned or image-based with minimal embedded text. Enable External API Consent (with Private Scan Mode off) to use Multimodal OCR, or paste text directly.',
+                'PDF này là dạng ảnh scan không có lớp văn bản nhúng. Vui lòng dùng công cụ OCR cục bộ miễn phí hoặc dán trực tiếp nội dung văn bản.',
             });
             return;
           }

@@ -4,6 +4,7 @@ import {
   BarChart3,
   BookCheck,
   Cpu,
+  Database,
   FileSearch,
   GitCompare,
   History,
@@ -13,6 +14,7 @@ import {
   Scale,
   ScanText,
   Settings,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
@@ -42,6 +44,11 @@ import { DocumentComparisonView } from './components/DocumentComparisonView';
 import { CitationCheckerView } from './components/CitationCheckerView';
 import { BenchmarkCenterView } from './components/BenchmarkCenterView';
 import { ScanHistoryView, SettingsView } from './components/HistoryAndSettingsViews';
+import { ZeroCostDashboardView } from './components/ZeroCostDashboardView';
+import { LocalRepositoryView } from './components/LocalRepositoryView';
+import { OfflineIndicator, PWAInstallButton, useOnlineStatus } from './components/PWAControls';
+import { listLocalRepoDocs, toReferenceDocumentInputs } from './utils/localKnowledgeIndex';
+import { runLocalBrowserScan } from './utils/localScanRunner';
 
 type NavView =
   | 'dashboard'
@@ -51,6 +58,8 @@ type NavView =
   | 'citations'
   | 'comparison'
   | 'full_scan'
+  | 'local_repository'
+  | 'cost_governance'
   | 'history'
   | 'benchmarks'
   | 'settings';
@@ -63,6 +72,8 @@ const NAV_ITEMS: Array<{ id: NavView; key: string; icon: React.ComponentType<{ c
   { id: 'integrity', key: 'nav_integrity', icon: Scale },
   { id: 'citations', key: 'nav_citations', icon: BookCheck },
   { id: 'comparison', key: 'nav_comparison', icon: GitCompare },
+  { id: 'local_repository', key: 'nav_local_repo', icon: Database },
+  { id: 'cost_governance', key: 'nav_cost_governance', icon: ShieldCheck },
   { id: 'history', key: 'nav_history', icon: History },
   { id: 'benchmarks', key: 'nav_benchmarks', icon: BarChart3 },
   { id: 'settings', key: 'nav_settings', icon: Settings },
@@ -91,16 +102,21 @@ export default function App() {
   });
   const [enabledSources, setEnabledSources] = useState<SourceProviderId[]>([
     'user_corpus',
+    'local_repository',
     'semantic_scholar',
     'openalex',
     'crossref',
     'core',
+    'doaj',
     'arxiv',
     'europe_pmc',
   ]);
   const [privateScanMode, setPrivateScanMode] = useState<boolean>(settings.defaultPrivateScanMode);
   const [externalApiConsent, setExternalApiConsent] = useState<boolean>(settings.defaultExternalApiConsent);
+  const [browserLocalOnly, setBrowserLocalOnly] = useState<boolean>(false);
+  const [localRepoCount, setLocalRepoCount] = useState<number>(0);
   const [referenceDocuments, setReferenceDocuments] = useState<ReferenceDocumentInput[]>([]);
+  const isOnline = useOnlineStatus();
 
   const [isScanning, setIsScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
@@ -135,13 +151,17 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
+    listLocalRepoDocs()
+      .then((docs) => setLocalRepoCount(docs.length))
+      .catch(() => {});
+    if (!isOnline) return;
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.capabilities) setServerHealth(d.capabilities);
       })
       .catch(() => {});
-  }, []);
+  }, [isOnline]);
 
   const updateSettings = (patch: Partial<UserSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -153,21 +173,46 @@ export default function App() {
     setIsScanning(true);
     setScanError(null);
     try {
+      // Merge IndexedDB Local Repository documents when local_repository is enabled
+      let mergedRefs = [...referenceDocuments];
+      if (enabledSources.includes('local_repository')) {
+        const localRepoRefs = await toReferenceDocumentInputs(12);
+        const existingIds = new Set(mergedRefs.map((r) => r.id));
+        for (const lr of localRepoRefs) {
+          if (!existingIds.has(lr.id)) mergedRefs.push(lr);
+        }
+      }
+
+      const scanPayload = {
+        title: title.trim() || undefined,
+        text,
+        documentType,
+        scanMode,
+        citationStyle,
+        exclusions,
+        enabledSources,
+        privateScanMode,
+        externalApiConsent: externalApiConsent && !privateScanMode,
+        referenceDocuments: mergedRefs,
+      };
+
+      // Run 100% in-browser when offline or user toggled Browser Local-Only mode
+      if (!isOnline || browserLocalOnly) {
+        const localReport = runLocalBrowserScan(scanPayload, !isOnline);
+        setLatestReport(localReport);
+        if (settings.saveHistoryOptIn) {
+          setHistory(saveScanToHistory(localReport));
+        }
+        setTimeout(() => {
+          resultsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 60);
+        return;
+      }
+
       const resp = await fetch('/api/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: title.trim() || undefined,
-          text,
-          documentType,
-          scanMode,
-          citationStyle,
-          exclusions,
-          enabledSources,
-          privateScanMode,
-          externalApiConsent: externalApiConsent && !privateScanMode,
-          referenceDocuments,
-        }),
+        body: JSON.stringify(scanPayload),
       });
       const data = await resp.json();
       if (!resp.ok) {
@@ -182,7 +227,30 @@ export default function App() {
         resultsAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 60);
     } catch {
-      setScanError('Unable to reach the analysis backend.');
+      // Graceful automatic offline fallback if backend unreachable
+      try {
+        const localRepoRefs = enabledSources.includes('local_repository')
+          ? await toReferenceDocumentInputs(12)
+          : [];
+        const fallbackReport = runLocalBrowserScan(
+          {
+            title: title.trim() || undefined,
+            text,
+            documentType,
+            scanMode,
+            citationStyle,
+            exclusions,
+            enabledSources,
+            privateScanMode: true,
+            externalApiConsent: false,
+            referenceDocuments: [...referenceDocuments, ...localRepoRefs],
+          },
+          true
+        );
+        setLatestReport(fallbackReport);
+      } catch {
+        setScanError('Unable to reach the analysis backend.');
+      }
     } finally {
       setIsScanning(false);
     }
@@ -233,9 +301,23 @@ export default function App() {
 
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
           <div className="font-medium text-slate-700 dark:text-slate-300">
-            {privateScanMode ? 'Private Scan Active' : externalApiConsent ? 'Open APIs Consented' : 'Local-Only Scope'}
+            {settings.uiLang === 'vi'
+              ? privateScanMode
+                ? 'Chế độ Quét Riêng tư'
+                : externalApiConsent
+                ? 'Đã cấp quyền API Mở'
+                : 'Phạm vi Cục bộ'
+              : privateScanMode
+              ? 'Private Scan Active'
+              : externalApiConsent
+              ? 'Open APIs Consented'
+              : 'Local-Only Scope'}
           </div>
-          <div>Zero default server retention</div>
+          <div>
+            {settings.uiLang === 'vi'
+              ? 'Không lưu tài liệu trên máy chủ'
+              : 'Zero default server retention'}
+          </div>
         </div>
       </aside>
 
@@ -310,6 +392,8 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <OfflineIndicator isOnline={isOnline} lang={settings.uiLang} />
+            <PWAInstallButton lang={settings.uiLang} />
             <button
               type="button"
               onClick={() => updateSettings({ uiLang: settings.uiLang === 'en' ? 'vi' : 'en' })}
@@ -428,26 +512,38 @@ export default function App() {
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs text-slate-600 dark:text-slate-300">
                   <div className="space-y-1">
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      01. Multi-Algorithm Similarity
+                      {settings.uiLang === 'vi'
+                        ? '01. Đối chiếu Đa thuật toán & Xuyên ngôn ngữ'
+                        : '01. Multi-Algorithm Similarity'}
                     </div>
                     <p>
-                      Rabin–Karp rolling hash, Winnowing, MinHash/LSH, LCS, Edit Distance, Jaccard, EN↔VI cross-language alignment, and non-overlapping union word coverage.
+                      {settings.uiLang === 'vi'
+                        ? 'Rabin–Karp, Winnowing, MinHash/LSH, LCS cấp từ, khoảng cách chỉnh sửa, chuẩn hóa dấu tiếng Việt, đối ứng khái niệm EN↔VI và tính tỷ lệ không cộng chồng.'
+                        : 'Rabin–Karp rolling hash, Winnowing, MinHash/LSH, LCS, Edit Distance, Jaccard, EN↔VI cross-language alignment, and non-overlapping union word coverage.'}
                     </p>
                   </div>
                   <div className="space-y-1">
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      02. Honest AI Signal Scoring
+                      {settings.uiLang === 'vi'
+                        ? '02. Chỉ số Tín hiệu AI Minh bạch'
+                        : '02. Honest AI Signal Scoring'}
                     </div>
                     <p>
-                      Multi-level stylometrics (Shannon entropy, Burstiness CV, MATTR, Yule’s K, drift) with Vietnamese/ESL false-positive dampening. Labeled strictly as uncalibrated AI Signal—never sole proof of misconduct.
+                      {settings.uiLang === 'vi'
+                        ? 'Phân tích văn phong đa cấp độ (Shannon entropy, Burstiness CV, MATTR, Yule’s K, độ lệch văn phong) kèm bộ giảm dương tính giả cho tiếng Việt/ESL. Không bao giờ dùng làm bằng chứng kết luận đơn lẻ.'
+                        : 'Multi-level stylometrics (Shannon entropy, Burstiness CV, MATTR, Yule’s K, drift) with Vietnamese/ESL false-positive dampening. Labeled strictly as uncalibrated AI Signal—never sole proof of misconduct.'}
                     </p>
                   </div>
                   <div className="space-y-1">
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      03. Legal Open Registries Only
+                      {settings.uiLang === 'vi'
+                        ? '03. Kiến trúc 0 USD & Nguồn Mở Hợp pháp'
+                        : '03. Zero-Cost Verified ($0) & Free Open Registries'}
                     </div>
                     <p>
-                      Queries Semantic Scholar (Dual-Mode Public / optional API key with automatic Crossref/OpenAlex/CORE fallback), OpenAlex, Crossref, CORE, arXiv, Europe PMC, and Google Search Grounding only with explicit consent. Proprietary closed indexes (Turnitin/Scopus/WoS) are never claimed.
+                      {settings.uiLang === 'vi'
+                        ? '100% chi phí API bắt buộc bằng 0 USD (khóa cứng endpoint trả phí). Truy vấn hợp pháp OpenAlex, Crossref, Semantic Scholar Public, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia và Kho IndexedDB ngoại tuyến.'
+                        : 'Verified $0.00 mandatory API cost (paid endpoints hard-blocked pre-flight). Queries free legal open registries (OpenAlex, Crossref, Semantic Scholar Public, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia) plus offline IndexedDB repository.'}
                     </p>
                   </div>
                 </div>
@@ -487,6 +583,10 @@ export default function App() {
                 error={scanError}
                 onStartAnalysis={handleStartAnalysis}
                 focusLabel={t[activeNavMeta.key]}
+                browserLocalOnly={browserLocalOnly}
+                setBrowserLocalOnly={setBrowserLocalOnly}
+                localRepoCount={localRepoCount}
+                isOnline={isOnline}
               />
 
               {latestReport && (
@@ -530,7 +630,25 @@ export default function App() {
             />
           )}
 
-          {/* 5. SCAN HISTORY */}
+          {/* 5. LOCAL KNOWLEDGE REPOSITORY (IndexedDB) */}
+          {activeView === 'local_repository' && (
+            <LocalRepositoryView
+              uiLang={settings.uiLang}
+              isOnline={isOnline}
+              onRepoChanged={setLocalRepoCount}
+            />
+          )}
+
+          {/* 6. ZERO-COST GOVERNANCE DASHBOARD */}
+          {activeView === 'cost_governance' && (
+            <ZeroCostDashboardView
+              uiLang={settings.uiLang}
+              isOnline={isOnline}
+              privateScanMode={privateScanMode}
+            />
+          )}
+
+          {/* 7. SCAN HISTORY */}
           {activeView === 'history' && (
             <ScanHistoryView
               uiLang={settings.uiLang}
@@ -546,13 +664,14 @@ export default function App() {
                 clearAllScanHistory();
                 setHistory([]);
               }}
+              onHistoryImported={(entries) => setHistory(entries)}
             />
           )}
 
-          {/* 6. BENCHMARK CENTER */}
+          {/* 8. BENCHMARK CENTER */}
           {activeView === 'benchmarks' && <BenchmarkCenterView uiLang={settings.uiLang} />}
 
-          {/* 7. SETTINGS */}
+          {/* 9. SETTINGS */}
           {activeView === 'settings' && (
             <SettingsView
               settings={settings}

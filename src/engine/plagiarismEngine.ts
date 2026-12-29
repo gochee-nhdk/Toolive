@@ -1,13 +1,24 @@
 import {
+  CrossLanguageConceptPair,
   ExclusionOptions,
   PlagiarismMatch,
+  PlagiarismMatchAlgorithmMetrics,
   PlagiarismReport,
   ReferenceDocumentInput,
   SimilarityType,
   SourceProviderId,
   StructuredDocument,
 } from '../types/integrity';
-import { normalizeTokenForMatching, tokenizeWordsWithOffsets } from './documentProcessor';
+import { detectLanguage, normalizeTokenForMatching, tokenizeWordsWithOffsets } from './documentProcessor';
+import {
+  BM25Index,
+  computeLocalSemanticVector,
+  computeSimHash,
+  localSemanticCosine,
+  reciprocalRankFusion,
+  simHashSimilarity,
+  smithWatermanTokenAlignment,
+} from './hybridRetrievalEngine';
 
 const COMMON_ACADEMIC_PHRASES = [
   'in this study we',
@@ -54,49 +65,170 @@ const DOMAIN_TERM_PHRASES = [
   'phân tích hồi quy tuyến tính',
 ];
 
-// Bilingual EN <-> VI academic concept dictionary for deterministic cross-language alignment (augmented by gemini-embedding-2 when available)
-const BILINGUAL_CONCEPT_MAP: Array<[string, string]> = [
-  ['academic integrity', 'liêm chính học thuật'],
-  ['plagiarism', 'đạo văn'],
-  ['artificial intelligence', 'trí tuệ nhân tạo'],
-  ['machine learning', 'học máy'],
-  ['deep learning', 'học sâu'],
-  ['natural language processing', 'xử lý ngôn ngữ tự nhiên'],
-  ['large language model', 'mô hình ngôn ngữ lớn'],
-  ['climate change', 'biến đổi khí hậu'],
-  ['renewable energy', 'năng lượng tái tạo'],
-  ['sustainable development', 'phát triển bền vững'],
-  ['higher education', 'giáo dục đại học'],
-  ['methodology', 'phương pháp nghiên cứu'],
-  ['literature review', 'tổng quan tài liệu'],
-  ['empirical evidence', 'bằng chứng thực nghiệm'],
-  ['statistical significance', 'ý nghĩa thống kê'],
-  ['neural network', 'mạng nơ ron'],
-  ['economic growth', 'tăng trưởng kinh tế'],
-  ['public health', 'y tế công cộng'],
-  ['data privacy', 'quyền riêng tư dữ liệu'],
-  ['citation', 'trích dẫn'],
-  ['reference', 'tài liệu tham khảo'],
-  ['paraphrasing', 'diễn đạt lại'],
-  ['semantic similarity', 'tương đồng ngữ nghĩa'],
-  ['evaluation', 'đánh giá'],
-  ['experiment', 'thực nghiệm'],
-  ['accuracy', 'độ chính xác'],
-  ['false positive', 'dương tính giả'],
-  ['university', 'đại học'],
-  ['student', 'sinh viên'],
-  ['researcher', 'nhà nghiên cứu'],
-  ['algorithm', 'thuật toán'],
-  ['carbon emissions', 'phát thải carbon'],
-  ['greenhouse gas', 'khí nhà kính'],
-  ['global warming', 'nóng lên toàn cầu'],
-  ['healthcare', 'chăm sóc sức khỏe'],
-  ['digital transformation', 'chuyển đổi số'],
-  ['blockchain', 'chuỗi khối'],
-  ['cybersecurity', 'an ninh mạng'],
-  ['financial', 'tài chính'],
-  ['supply chain', 'chuỗi cung ứng'],
+// Expanded 130+ Bilingual EN <-> VI academic concept dictionary covering STEM, Economics, Medicine, Law, Education, and Research Methodology
+// Augmented by gemini-embedding-2 multilingual embeddings when External API Consent is enabled.
+const BILINGUAL_CONCEPT_MAP: Array<[string, string[]]> = [
+  // Academic Integrity & Research Methodology
+  ['academic integrity', ['liêm chính học thuật', 'trung thực học thuật']],
+  ['plagiarism', ['đạo văn', 'sao chép trái phép']],
+  ['self plagiarism', ['tự đạo văn', 'tái sử dụng văn bản']],
+  ['paraphrasing', ['diễn đạt lại', 'viết lại theo cách khác']],
+  ['semantic similarity', ['tương đồng ngữ nghĩa', 'tương tự ngữ nghĩa']],
+  ['citation', ['trích dẫn', 'dẫn nguồn']],
+  ['reference', ['tài liệu tham khảo', 'nguồn tham khảo']],
+  ['methodology', ['phương pháp nghiên cứu', 'phương pháp luận']],
+  ['literature review', ['tổng quan tài liệu', 'tổng quan nghiên cứu']],
+  ['systematic review', ['tổng quan hệ thống', 'đánh giá hệ thống']],
+  ['meta analysis', ['phân tích tổng hợp', 'phân tích gộp']],
+  ['bibliometric', ['trắc lượng thư mục', 'phân tích thư mục']],
+  ['quantitative research', ['nghiên cứu định lượng', 'phương pháp định lượng']],
+  ['qualitative research', ['nghiên cứu định tính', 'phương pháp định tính']],
+  ['mixed methods', ['phương pháp hỗn hợp', 'nghiên cứu kết hợp']],
+  ['research hypothesis', ['giả thuyết nghiên cứu', 'giả thuyết khoa học']],
+  ['research question', ['câu hỏi nghiên cứu']],
+  ['theoretical framework', ['khung lý thuyết', 'cơ sở lý thuyết']],
+  ['conceptual model', ['mô hình khái niệm', 'mô hình nghiên cứu']],
+  ['case study', ['nghiên cứu tình huống', 'nghiên cứu điển hình']],
+  ['longitudinal study', ['nghiên cứu theo chiều dọc', 'nghiên cứu dài hạn']],
+  ['cross sectional', ['nghiên cứu cắt ngang', 'khảo sát cắt ngang']],
+  ['empirical evidence', ['bằng chứng thực nghiệm', 'dữ liệu thực nghiệm']],
+  ['experimental results', ['kết quả thực nghiệm', 'kết quả thí nghiệm']],
+  ['sample size', ['kích thước mẫu', 'cỡ mẫu']],
+  ['questionnaire', ['bảng câu hỏi', 'phiếu khảo sát']],
+  ['survey', ['khảo sát', 'điều tra xã hội học']],
+  ['interview', ['phỏng vấn sâu', 'phỏng vấn bán cấu trúc']],
+  ['peer review', ['phản biện khoa học', 'bình duyệt']],
+  ['thesis', ['luận văn', 'khóa luận']],
+  ['dissertation', ['luận án tiến sĩ', 'luận án']],
+  ['ethics', ['đạo đức nghiên cứu', 'đạo đức học thuật']],
+  ['limitation', ['hạn chế nghiên cứu', 'giới hạn của nghiên cứu']],
+  ['recommendation', ['kiến nghị', 'hàm ý chính sách', 'khuyến nghị']],
+  // Statistics, Econometrics & Data Analysis
+  ['statistical significance', ['ý nghĩa thống kê', 'có ý nghĩa thống kê']],
+  ['regression model', ['mô hình hồi quy', 'phân tích hồi quy']],
+  ['linear regression', ['hồi quy tuyến tính']],
+  ['logistic regression', ['hồi quy logistic']],
+  ['correlation', ['tương quan', 'hệ số tương quan']],
+  ['causality', ['quan hệ nhân quả', 'tác động nhân quả']],
+  ['variance', ['phương sai', 'phân tích phương sai']],
+  ['standard deviation', ['độ lệch chuẩn']],
+  ['standard error', ['sai số chuẩn']],
+  ['confidence interval', ['khoảng tin cậy']],
+  ['reliability', ['độ tin cậy']],
+  ['validity', ['độ giá trị', 'tính hiệu lực']],
+  ['cronbach', ['hệ số cronbach', 'cronbach alpha']],
+  ['structural equation', ['mô hình cấu trúc tuyến tính', 'mô hình sem']],
+  ['factor analysis', ['phân tích nhân tố']],
+  ['descriptive statistics', ['thống kê mô tả']],
+  ['hypothesis testing', ['kiểm định giả thuyết']],
+  ['data collection', ['thu thập dữ liệu']],
+  ['data analysis', ['phân tích dữ liệu']],
+  ['variable', ['biến độc lập', 'biến phụ thuộc', 'biến trung gian']],
+  ['dataset', ['tập dữ liệu', 'bộ dữ liệu']],
+  ['benchmark', ['chuẩn đánh giá', 'bộ kiểm định']],
+  // AI, Computer Science & Engineering
+  ['artificial intelligence', ['trí tuệ nhân tạo']],
+  ['machine learning', ['học máy']],
+  ['deep learning', ['học sâu']],
+  ['natural language processing', ['xử lý ngôn ngữ tự nhiên']],
+  ['large language model', ['mô hình ngôn ngữ lớn']],
+  ['neural network', ['mạng nơ ron', 'mạng thần kinh nhân tạo']],
+  ['transformer', ['kiến trúc transformer', 'mô hình transformer']],
+  ['computer vision', ['thị giác máy tính']],
+  ['algorithm', ['thuật toán', 'giải thuật']],
+  ['optimization', ['tối ưu hóa']],
+  ['classification', ['phân loại', 'bài toán phân loại']],
+  ['clustering', ['phân cụm']],
+  ['prediction', ['dự báo', 'dự đoán']],
+  ['accuracy', ['độ chính xác']],
+  ['precision', ['độ chuẩn xác']],
+  ['recall', ['độ nhạy', 'độ bao phủ']],
+  ['false positive', ['dương tính giả', 'cảnh báo giả']],
+  ['false negative', ['âm tính giả', 'bỏ sót']],
+  ['overfitting', ['quá khớp']],
+  ['big data', ['dữ liệu lớn']],
+  ['cloud computing', ['điện toán đám mây']],
+  ['internet of things', ['internet vạn vật']],
+  ['blockchain', ['chuỗi khối']],
+  ['cybersecurity', ['an ninh mạng', 'bảo mật thông tin']],
+  ['data privacy', ['quyền riêng tư dữ liệu', 'bảo vệ dữ liệu cá nhân']],
+  ['digital transformation', ['chuyển đổi số']],
+  ['automation', ['tự động hóa']],
+  ['simulation', ['mô phỏng']],
+  ['architecture', ['kiến trúc hệ thống']],
+  // Economics, Finance, Business & Management
+  ['economic growth', ['tăng trưởng kinh tế']],
+  ['sustainable development', ['phát triển bền vững']],
+  ['financial market', ['thị trường tài chính']],
+  ['corporate governance', ['quản trị doanh nghiệp']],
+  ['supply chain', ['chuỗi cung ứng']],
+  ['inflation', ['lạm phát']],
+  ['monetary policy', ['chính sách tiền tệ']],
+  ['fiscal policy', ['chính sách tài khóa']],
+  ['foreign direct investment', ['đầu tư trực tiếp nước ngoài']],
+  ['gross domestic product', ['tổng sản phẩm quốc nội']],
+  ['small and medium enterprise', ['doanh nghiệp nhỏ và vừa']],
+  ['competitive advantage', ['lợi thế cạnh tranh']],
+  ['customer satisfaction', ['sự hài lòng của khách hàng']],
+  ['consumer behavior', ['hành vi người tiêu dùng']],
+  ['human resource', ['nguồn nhân lực', 'quản trị nhân lực']],
+  ['innovation', ['đổi mới sáng tạo']],
+  ['risk management', ['quản trị rủi ro', 'quản lý rủi ro']],
+  ['financial', ['tài chính', 'hiệu quả tài chính']],
+  ['productivity', ['năng suất lao động', 'năng suất']],
+  ['e commerce', ['thương mại điện tử']],
+  // Climate, Energy & Environment
+  ['climate change', ['biến đổi khí hậu']],
+  ['renewable energy', ['năng lượng tái tạo']],
+  ['carbon emissions', ['phát thải carbon', 'khí thải carbon']],
+  ['greenhouse gas', ['khí nhà kính']],
+  ['global warming', ['nóng lên toàn cầu', 'ấm lên toàn cầu']],
+  ['circular economy', ['kinh tế tuần hoàn']],
+  ['environmental impact', ['tác động môi trường']],
+  ['biodiversity', ['đa dạng sinh học']],
+  ['urbanization', ['đô thị hóa']],
+  ['water resources', ['tài nguyên nước']],
+  ['solar energy', ['năng lượng mặt trời']],
+  ['energy efficiency', ['hiệu quả năng lượng', 'tiết kiệm năng lượng']],
+  // Healthcare, Medicine & Life Sciences
+  ['public health', ['y tế công cộng', 'sức khỏe cộng đồng']],
+  ['healthcare', ['chăm sóc sức khỏe', 'hệ thống y tế']],
+  ['clinical trial', ['thử nghiệm lâm sàng']],
+  ['diagnosis', ['chẩn đoán']],
+  ['treatment', ['điều trị', 'phác đồ điều trị']],
+  ['mental health', ['sức khỏe tâm thần']],
+  ['epidemiology', ['dịch tễ học']],
+  ['quality of life', ['chất lượng cuộc sống']],
+  ['patient', ['bệnh nhân', 'người bệnh']],
+  // Education, Law & Public Policy
+  ['higher education', ['giáo dục đại học']],
+  ['curriculum', ['chương trình đào tạo']],
+  ['teaching quality', ['chất lượng giảng dạy']],
+  ['learning outcomes', ['chuẩn đầu ra', 'kết quả học tập']],
+  ['public policy', ['chính sách công']],
+  ['legal framework', ['khung pháp lý', 'hành lang pháp lý']],
+  ['intellectual property', ['sở hữu trí tuệ']],
+  ['social media', ['mạng xã hội']],
+  ['university', ['đại học', 'trường đại học']],
+  ['student', ['sinh viên', 'học viên']],
+  ['researcher', ['nhà nghiên cứu']],
+  ['evaluation', ['đánh giá']],
+  ['experiment', ['thực nghiệm', 'thí nghiệm']],
 ];
+
+const VIETNAMESE_DIACRITIC_RX = /[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/i;
+
+export function stripVietnameseDiacritics(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D');
+}
+
+export function foldVietnameseForFuzzyMatch(input: string): string {
+  return stripVietnameseDiacritics(normalizeTokenForMatching(input));
+}
 
 // --- 1. Rolling Hash (Rabin-Karp) & Winnowing Fingerprinting ---
 const RK_BASE = 257;
@@ -270,27 +402,213 @@ export function cosineSimilarity(vecA: number[], vecB: number[]): number {
   return denom === 0 ? 0 : dot / denom;
 }
 
-// --- 7. Cross-Language Lexical Concept Alignment ---
-function extractCanonicalConcepts(normText: string): Set<string> {
-  const concepts = new Set<string>();
-  for (const [en, vi] of BILINGUAL_CONCEPT_MAP) {
-    if (normText.includes(en) || normText.includes(vi)) {
-      concepts.add(en);
+// --- 7. Enhanced Cross-Language Lexical Concept Alignment (EN <-> VI + Diacritic-Aware) ---
+interface CanonicalConceptHit {
+  term: string;
+  lang: 'en' | 'vi' | 'neutral';
+}
+
+function extractCanonicalConceptDetails(rawText: string): Map<string, CanonicalConceptHit> {
+  const normText = normalizeTokenForMatching(rawText);
+  const foldedText = foldVietnameseForFuzzyMatch(rawText);
+  const concepts = new Map<string, CanonicalConceptHit>();
+
+  for (const [en, viList] of BILINGUAL_CONCEPT_MAP) {
+    if (normText.includes(en)) {
+      concepts.set(en, { term: en, lang: 'en' });
+      continue;
+    }
+    for (const vi of viList) {
+      if (normText.includes(vi)) {
+        concepts.set(en, { term: vi, lang: 'vi' });
+        break;
+      }
+      const foldedVi = foldVietnameseForFuzzyMatch(vi);
+      // Only use diacritic-folded phrase match for multi-word Vietnamese compounds (>= 2 syllables) to prevent false positives
+      if (foldedVi.includes(' ') && foldedText.includes(foldedVi)) {
+        concepts.set(en, { term: vi, lang: 'vi' });
+        break;
+      }
     }
   }
-  // Preserve numbers & years & proper acronyms as language-invariant anchors
-  const anchors = normText.match(/\b(?:\d+(?:\.\d+)?%?|(?:19|20)\d{2})\b/g) ?? [];
-  for (const a of anchors) concepts.add(`num:${a}`);
+
+  // Preserve numbers, percentages, years, and uppercase scientific acronyms as language-invariant anchors
+  const numAnchors = normText.match(/\b(?:\d+(?:\.\d+)?%?|(?:19|20)\d{2})\b/g) ?? [];
+  for (const a of numAnchors) concepts.set(`num:${a}`, { term: a, lang: 'neutral' });
+
+  const acronyms = rawText.match(/\b[A-Z]{3,6}\b/g) ?? [];
+  for (const acr of acronyms) {
+    if (!['THE', 'AND', 'FOR', 'NOT', 'ARE', 'WAS', 'BUT', 'ALL', 'CAN'].includes(acr)) {
+      concepts.set(`acr:${acr.toLowerCase()}`, { term: acr, lang: 'neutral' });
+    }
+  }
+
   return concepts;
 }
 
+export function computeDetailedCrossLanguageAlignment(
+  textA: string,
+  textB: string
+): { score: number; matchedPairs: CrossLanguageConceptPair[] } {
+  // Never emit cross-language alignment when both texts are clearly in the same language (VI<->VI or EN<->EN)
+  const langA = detectLanguage(textA).language;
+  const langB = detectLanguage(textB).language;
+  if ((langA === 'vi' && langB === 'vi') || (langA === 'en' && langB === 'en')) {
+    return { score: 0, matchedPairs: [] };
+  }
+
+  const mapA = extractCanonicalConceptDetails(textA);
+  const mapB = extractCanonicalConceptDetails(textB);
+  if (mapA.size < 2 || mapB.size < 2) return { score: 0, matchedPairs: [] };
+
+  const matchedPairs: CrossLanguageConceptPair[] = [];
+  let bilingualBridgeCount = 0;
+
+  for (const [key, hitA] of mapA.entries()) {
+    const hitB = mapB.get(key);
+    if (!hitB) continue;
+    const isGenuineBridge =
+      hitA.lang !== 'neutral' && hitB.lang !== 'neutral' && hitA.lang !== hitB.lang;
+    const isNeutralAnchor = hitA.lang === 'neutral' && hitB.lang === 'neutral';
+    if (isGenuineBridge) {
+      bilingualBridgeCount++;
+      matchedPairs.push({
+        conceptKey: key,
+        manuscriptTerm: hitA.term,
+        sourceTerm: hitB.term,
+      });
+    } else if (isNeutralAnchor) {
+      matchedPairs.push({
+        conceptKey: key.replace(/^(?:num|acr):/, ''),
+        manuscriptTerm: hitA.term,
+        sourceTerm: hitB.term,
+      });
+    }
+  }
+
+  // Must have at least 1 real EN<->VI translated concept bridge and >=2 total aligned anchors
+  if (bilingualBridgeCount < 1 || matchedPairs.length < 2) {
+    return { score: 0, matchedPairs: [] };
+  }
+
+  const setA = new Set(mapA.keys());
+  const setB = new Set(mapB.keys());
+  const jaccard = jaccardSimilarity(setA, setB);
+  const overlapCoeff = matchedPairs.length / Math.min(setA.size, setB.size);
+  // Blend Jaccard and Overlap Coefficient so concise Vietnamese translations of longer English sentences still register clearly
+  const score = Number((jaccard * 0.5 + overlapCoeff * 0.5).toFixed(4));
+  return { score, matchedPairs };
+}
+
 export function computeCrossLanguageLexicalAlignment(textA: string, textB: string): number {
-  const normA = normalizeTokenForMatching(textA);
-  const normB = normalizeTokenForMatching(textB);
-  const cA = extractCanonicalConcepts(normA);
-  const cB = extractCanonicalConcepts(normB);
-  if (cA.size < 2 || cB.size < 2) return 0;
-  return jaccardSimilarity(cA, cB);
+  return computeDetailedCrossLanguageAlignment(textA, textB).score;
+}
+
+// --- 7b. Diacritic-Asymmetric Vietnamese Fuzzy Matching (Catches stripped-diacritic copy evasion without hurting accented precision) ---
+export function computeDiacriticFoldedVietnameseSimilarity(
+  textA: string,
+  textB: string
+): { triggered: boolean; lcs: number; triJaccard: number } {
+  const aHasDiacritics = VIETNAMESE_DIACRITIC_RX.test(textA);
+  const bHasDiacritics = VIETNAMESE_DIACRITIC_RX.test(textB);
+  // Only apply diacritic folding when one side has Vietnamese diacritics and the other lacks them (evasion / OCR loss)
+  if (aHasDiacritics === bHasDiacritics) {
+    return { triggered: false, lcs: 0, triJaccard: 0 };
+  }
+  const tokensA = tokenizeWordsWithOffsets(stripVietnameseDiacritics(textA)).map((t) => t.norm);
+  const tokensB = tokenizeWordsWithOffsets(stripVietnameseDiacritics(textB)).map((t) => t.norm);
+  if (tokensA.length < 6 || tokensB.length < 6) {
+    return { triggered: false, lcs: 0, triJaccard: 0 };
+  }
+  const triA = buildNgrams(tokensA, 3);
+  const triB = buildNgrams(tokensB, 3);
+  const triJaccard = jaccardSimilarity(triA, triB);
+  if (triJaccard < 0.22) {
+    return { triggered: false, lcs: 0, triJaccard };
+  }
+  const lcs = tokenLcsRatio(tokensA, tokensB);
+  return { triggered: lcs >= 0.52 || triJaccard >= 0.35, lcs, triJaccard };
+}
+
+// --- 7c. Token-Level LCS Alignment Diff Utility for Side-by-Side Reviewer Inspector ---
+export interface DiffToken {
+  text: string;
+  status: 'matched' | 'reordered' | 'changed' | 'space';
+}
+
+export function computeTokenLevelDiff(
+  primaryText: string,
+  referenceText: string,
+  foldDiacritics = false
+): DiffToken[] {
+  const normWord = (w: string) => {
+    const cleaned = w.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+    return foldDiacritics ? stripVietnameseDiacritics(cleaned) : cleaned;
+  };
+
+  const parts = primaryText.split(/(\s+)/);
+  const refTokens = referenceText
+    .split(/\s+/)
+    .map(normWord)
+    .filter((w) => w.length > 0)
+    .slice(0, 140);
+  const refSet = new Set(refTokens.filter((w) => w.length > 1));
+
+  // Extract indices of non-space tokens in primaryText for LCS alignment
+  const wordIndices: number[] = [];
+  const primNorms: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (!/^\s+$/.test(parts[i]) && parts[i].length > 0) {
+      const nw = normWord(parts[i]);
+      if (nw.length > 0 && primNorms.length < 140) {
+        wordIndices.push(i);
+        primNorms.push(nw);
+      }
+    }
+  }
+
+  // Compute DP table for exact LCS reconstruction
+  const m = primNorms.length;
+  const n = refTokens.length;
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      if (primNorms[i - 1] === refTokens[j - 1]) {
+        dp[i][j] = dp[i - 1][j - 1] + 1;
+      } else {
+        dp[i][j] = dp[i - 1][j] >= dp[i][j - 1] ? dp[i - 1][j] : dp[i][j - 1];
+      }
+    }
+  }
+
+  const lcsMatchedWordPos = new Set<number>();
+  let i = m;
+  let j = n;
+  while (i > 0 && j > 0) {
+    if (primNorms[i - 1] === refTokens[j - 1]) {
+      lcsMatchedWordPos.add(wordIndices[i - 1]);
+      i--;
+      j--;
+    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
+      i--;
+    } else {
+      j--;
+    }
+  }
+
+  return parts.map((part, idx) => {
+    if (/^\s+$/.test(part) || part.length === 0) {
+      return { text: part, status: 'space' as const };
+    }
+    if (lcsMatchedWordPos.has(idx)) {
+      return { text: part, status: 'matched' as const };
+    }
+    const nw = normWord(part);
+    if (nw.length > 1 && refSet.has(nw)) {
+      return { text: part, status: 'reordered' as const };
+    }
+    return { text: part, status: 'changed' as const };
+  });
 }
 
 // --- 8. Non-Overlapping Union Interval Coverage (Prevents Double Counting!) ---
@@ -465,11 +783,15 @@ export function compareDocumentAgainstSources(
   const matches: PlagiarismMatch[] = [];
   let matchCounter = 0;
 
-  // Pre-index source passages
+  // Pre-index source passages with Layer 2 (Fingerprints, MinHash, SimHash) & Layer 3/4 (BM25 + Local Multilingual Semantic Vectors)
+  const bm25Index = new BM25Index(1.5, 0.75);
+  let passageSeq = 0;
+
   const indexedSources = sources
     .filter((s) => s.text && s.text.trim().length >= 20)
     .map((src) => {
       const passages = splitSourcePassages(src.text).map((pText) => {
+        const passageId = `p_${++passageSeq}`;
         const tokens = tokenizeWordsWithOffsets(pText).map((t) => t.norm);
         const triGrams = buildNgrams(tokens, 3);
         const biGrams = buildNgrams(tokens, 2);
@@ -478,7 +800,12 @@ export function compareDocumentAgainstSources(
         const fingerprints = winnowFingerprints(rkHashes, 3);
         const minHash = computeMinHashSignature(triGrams);
         const lshBands = new Set(computeLshBands(minHash, 8));
+        const simHash = computeSimHash(tokens);
+        const conceptKeys = Array.from(extractCanonicalConceptDetails(pText).keys());
+        const localVec = computeLocalSemanticVector(pText, conceptKeys);
+        bm25Index.addDocument(passageId, tokens);
         return {
+          passageId,
           text: pText,
           norm: normalizeTokenForMatching(pText),
           tokens,
@@ -488,6 +815,8 @@ export function compareDocumentAgainstSources(
           fingerprints,
           minHash,
           lshBands,
+          simHash,
+          localVec,
           embedding: optionalEmbeddings?.get(pText),
         };
       });
@@ -505,7 +834,37 @@ export function compareDocumentAgainstSources(
     const sentFP = winnowFingerprints(sentRK, 3);
     const sentMinHash = computeMinHashSignature(sentTri);
     const sentLsh = computeLshBands(sentMinHash, 8);
+    const sentSimHash = computeSimHash(sentTokens);
+    const sentConceptKeys = Array.from(extractCanonicalConceptDetails(sent.text).keys());
+    const sentLocalVec = computeLocalSemanticVector(sent.text, sentConceptKeys);
     const sentEmb = optionalEmbeddings?.get(sent.text);
+
+    // Layer 3: Hybrid Sparse (BM25) + Local Dense Vector + SimHash Reciprocal Rank Fusion
+    const bm25Scores = bm25Index.scoreQuery(sentTokens);
+    const bm25Ranked: Array<{ id: string; score: number }> = [];
+    const denseRanked: Array<{ id: string; score: number }> = [];
+    const simHashRanked: Array<{ id: string; score: number }> = [];
+    const passageLocalDense = new Map<string, number>();
+    const passageSimHash = new Map<string, number>();
+
+    for (const { passages } of indexedSources) {
+      for (const p of passages) {
+        const bm = bm25Scores.get(p.passageId) ?? 0;
+        const dens = localSemanticCosine(sentLocalVec, p.localVec);
+        const sh = simHashSimilarity(sentSimHash, p.simHash);
+        passageLocalDense.set(p.passageId, dens);
+        passageSimHash.set(p.passageId, sh);
+        if (bm > 0) bm25Ranked.push({ id: p.passageId, score: bm });
+        if (dens >= 0.25) denseRanked.push({ id: p.passageId, score: dens });
+        if (sh >= 0.65) simHashRanked.push({ id: p.passageId, score: sh });
+      }
+    }
+    bm25Ranked.sort((a, b) => b.score - a.score);
+    denseRanked.sort((a, b) => b.score - a.score);
+    simHashRanked.sort((a, b) => b.score - a.score);
+    const rrfMap = new Map(
+      reciprocalRankFusion([bm25Ranked, denseRanked, simHashRanked], 60).map((r) => [r.id, r.rrfScore])
+    );
 
     for (const { src, passages } of indexedSources) {
       let bestCandidate: {
@@ -516,6 +875,9 @@ export function compareDocumentAgainstSources(
         algorithms: string[];
         explanation: string;
         needsReview: boolean;
+        metrics: PlagiarismMatchAlgorithmMetrics;
+        alignedConceptPairs?: CrossLanguageConceptPair[];
+        diacriticNormalizationTriggered?: boolean;
       } | null = null;
 
       for (const p of passages) {
@@ -534,26 +896,47 @@ export function compareDocumentAgainstSources(
           fpOverlap = hits / Math.min(sentFP.size, p.fingerprints.size);
         }
 
-        // 3. LSH + MinHash + Jaccard n-grams
+        // 3. LSH + MinHash + SimHash + Jaccard n-grams + BM25 + RRF
         const lshHit = sentLsh.some((b) => p.lshBands.has(b));
         const minHashEst = estimateMinHashSimilarity(sentMinHash, p.minHash);
         const triJaccard = jaccardSimilarity(sentTri, p.triGrams);
         const biJaccard = jaccardSimilarity(sentBi, p.biGrams);
         const uniJaccard = jaccardSimilarity(sentUni, p.uniSet);
+        const simHashSim = passageSimHash.get(p.passageId) ?? 0;
+        const localSemCosine = passageLocalDense.get(p.passageId) ?? 0;
+        const bm25Score = bm25Scores.get(p.passageId) ?? 0;
+        const rrfScore = rrfMap.get(p.passageId) ?? 0;
 
-        // 4. LCS & Edit Distance (computed when lexical signal warrants deeper alignment)
+        // 4. LCS, Edit Distance & Smith-Waterman Local Alignment
         let lcs = 0;
         let editSim = 0;
-        if (exactContainment || fpOverlap >= 0.15 || biJaccard >= 0.14 || uniJaccard >= 0.34 || lshHit) {
+        let swNorm = 0;
+        let swAlignedLen = 0;
+        if (
+          exactContainment ||
+          fpOverlap >= 0.15 ||
+          biJaccard >= 0.14 ||
+          uniJaccard >= 0.34 ||
+          lshHit ||
+          simHashSim >= 0.78 ||
+          localSemCosine >= 0.55
+        ) {
           lcs = tokenLcsRatio(sentTokens, p.tokens);
           editSim = tokenEditSimilarity(sentTokens, p.tokens);
+          const sw = smithWatermanTokenAlignment(sentTokens, p.tokens);
+          swNorm = sw.normalizedScore;
+          swAlignedLen = sw.alignedSpanLength;
         }
 
-        // 5. Semantic Embedding Cosine (when available)
+        // 4b. Diacritic-Asymmetric Vietnamese Evasion Check
+        const diacriticFuzzy = computeDiacriticFoldedVietnameseSimilarity(sent.text, p.text);
+
+        // 5. Semantic Embedding Cosine (optional external vector or local multilingual vector)
         const embCosine = sentEmb && p.embedding ? cosineSimilarity(sentEmb, p.embedding) : 0;
 
-        // 6. Cross-language alignment (EN <-> VI)
-        const crossLangLex = computeCrossLanguageLexicalAlignment(sent.text, p.text);
+        // 6. Cross-language alignment (EN <-> VI with explicit concept pairs)
+        const crossLangDetail = computeDetailedCrossLanguageAlignment(sent.text, p.text);
+        const crossLangLex = crossLangDetail.score;
 
         // Determine classification & confidence without conflating mere topic similarity with plagiarism
         let type: SimilarityType | null = null;
@@ -561,47 +944,78 @@ export function compareDocumentAgainstSources(
         let confidence = 0;
         let explanation = '';
         let needsReview = false;
+        let diacriticTriggered = false;
 
         if (exactContainment || (lcs >= 0.82 && triJaccard >= 0.65) || (fpOverlap >= 0.72 && lcs >= 0.75)) {
           type = src.isSelfWork ? 'self_plagiarism' : 'exact';
           score = Math.round(Math.min(100, Math.max(lcs, triJaccard, exactContainment ? 0.96 : 0) * 100));
           confidence = Math.round(Math.min(98, 80 + score * 0.18));
-          algorithms.push('Exact Matching', 'Rabin-Karp Winnowing', 'Token LCS', '3-gram Jaccard');
-          explanation = `Direct verbatim overlap verified across ${sent.wordCount} tokens (LCS ${(lcs * 100).toFixed(0)}%, 3-gram Jaccard ${(triJaccard * 100).toFixed(0)}%).`;
-        } else if (lcs >= 0.56 || (triJaccard >= 0.32 && editSim >= 0.48) || (fpOverlap >= 0.35 && biJaccard >= 0.32)) {
+          algorithms.push('Exact Matching', 'Rabin-Karp Winnowing', 'SimHash', 'Token LCS', 'Smith-Waterman');
+          explanation = `Direct verbatim overlap verified across ${sent.wordCount} tokens (LCS ${(lcs * 100).toFixed(0)}%, Smith-Waterman ${(swNorm * 100).toFixed(0)}%, 3-gram Jaccard ${(triJaccard * 100).toFixed(0)}%).`;
+        } else if (diacriticFuzzy.triggered) {
           type = src.isSelfWork ? 'self_plagiarism' : 'partial';
-          score = Math.round(Math.min(94, (lcs * 0.45 + editSim * 0.3 + biJaccard * 0.25) * 100));
+          diacriticTriggered = true;
+          score = Math.round(Math.min(95, Math.max(diacriticFuzzy.lcs, diacriticFuzzy.triJaccard) * 100));
+          confidence = Math.round(Math.min(91, 66 + score * 0.25));
+          algorithms.push('Vietnamese Diacritic-Folded LCS', '3-gram Shingling');
+          explanation = `Vietnamese diacritic-normalized overlap detected (Folded LCS ${(diacriticFuzzy.lcs * 100).toFixed(0)}%, 3-gram Jaccard ${(diacriticFuzzy.triJaccard * 100).toFixed(0)}%). Verify whether tonal marks were omitted or altered from the source.`;
+          needsReview = true;
+        } else if (
+          lcs >= 0.56 ||
+          (triJaccard >= 0.32 && editSim >= 0.48) ||
+          (fpOverlap >= 0.35 && biJaccard >= 0.32) ||
+          (swNorm >= 0.65 && swAlignedLen >= 9 && biJaccard >= 0.22)
+        ) {
+          type = src.isSelfWork ? 'self_plagiarism' : 'partial';
+          score = Math.round(
+            Math.min(94, Math.max(lcs * 0.45 + editSim * 0.3 + biJaccard * 0.25, swNorm * 0.85) * 100)
+          );
           confidence = Math.round(Math.min(92, 68 + score * 0.24));
-          algorithms.push('Shingling', 'MinHash/LSH', 'Token LCS', 'Levenshtein Edit Distance');
-          explanation = `Substantial partial copy or clause reordering detected (LCS ${(lcs * 100).toFixed(0)}%, Edit Similarity ${(editSim * 100).toFixed(0)}%, MinHash ${(minHashEst * 100).toFixed(0)}%).`;
+          algorithms.push('Shingling', 'SimHash', 'MinHash/LSH', 'Smith-Waterman', 'Token LCS');
+          explanation = `Substantial partial copy or clause reordering detected (LCS ${(lcs * 100).toFixed(0)}%, Smith-Waterman ${(swNorm * 100).toFixed(0)}%, Edit Similarity ${(editSim * 100).toFixed(0)}%, MinHash ${(minHashEst * 100).toFixed(0)}%).`;
         } else if (
           (uniJaccard >= 0.42 && biJaccard >= 0.14) ||
           (uniJaccard >= 0.48 && lcs >= 0.36) ||
-          (embCosine >= 0.84 && uniJaccard >= 0.28)
+          (embCosine >= 0.84 && uniJaccard >= 0.28) ||
+          (localSemCosine >= 0.68 && uniJaccard >= 0.34 && biJaccard >= 0.10)
         ) {
           type = src.isSelfWork ? 'self_plagiarism' : 'paraphrased';
           score = Math.round(
-            Math.min(89, Math.max(uniJaccard * 0.5 + lcs * 0.35 + biJaccard * 0.15, embCosine * 0.85) * 100)
+            Math.min(
+              89,
+              Math.max(
+                uniJaccard * 0.5 + lcs * 0.35 + biJaccard * 0.15,
+                embCosine * 0.85,
+                localSemCosine * 0.82
+              ) * 100
+            )
           );
           confidence = Math.round(Math.min(86, 56 + score * 0.3));
-          algorithms.push('Lexical Overlap', '2-gram Shingling', 'Token Alignment');
-          if (embCosine >= 0.84) algorithms.push('Semantic Embedding Cosine');
-          explanation = `Paraphrasing / synonym substitution or structural rewording signal (Lexical Jaccard ${(uniJaccard * 100).toFixed(0)}%, LCS ${(lcs * 100).toFixed(0)}%). Requires human verification.`;
+          algorithms.push('Hybrid BM25+RRF', 'Local Multilingual Vector', 'Lexical Overlap', '2-gram Shingling');
+          if (embCosine >= 0.84) algorithms.push('External Embedding Cosine');
+          explanation = `Paraphrasing / synonym substitution or structural rewording signal (Lexical Jaccard ${(uniJaccard * 100).toFixed(0)}%, Local Semantic ${(localSemCosine * 100).toFixed(0)}%, LCS ${(lcs * 100).toFixed(0)}%). Requires human verification.`;
           needsReview = true;
         } else if (crossLangLex >= 0.42 || (embCosine >= 0.83 && uniJaccard < 0.15)) {
           type = 'cross_language';
           score = Math.round(Math.min(88, Math.max(crossLangLex * 95, embCosine * 92)));
-          confidence = embCosine >= 0.83 ? Math.round(Math.min(84, embCosine * 88)) : Math.round(Math.min(76, 52 + crossLangLex * 35));
-          if (crossLangLex >= 0.42) algorithms.push('Bilingual Concept Alignment (EN↔VI)');
-          if (embCosine >= 0.83) algorithms.push('Multilingual Embedding Cosine (gemini-embedding-2)');
-          explanation = `Cross-language semantic alignment detected between source and document (Alignment score ${score}%). Verify translation provenance and attribution.`;
+          confidence = embCosine >= 0.83 ? Math.round(Math.min(84, embCosine * 88)) : Math.round(Math.min(78, 52 + crossLangLex * 36));
+          if (crossLangLex >= 0.42) algorithms.push('Bilingual Concept Alignment (EN↔VI)', 'Local Multilingual Vector');
+          if (embCosine >= 0.83) algorithms.push('Multilingual Embedding Cosine');
+          const pairHint =
+            crossLangDetail.matchedPairs.length > 0
+              ? ` Aligned concepts: ${crossLangDetail.matchedPairs
+                  .slice(0, 4)
+                  .map((cp) => `${cp.manuscriptTerm} ↔ ${cp.sourceTerm}`)
+                  .join(', ')}.`
+              : '';
+          explanation = `Cross-language semantic alignment detected between source and document (Alignment score ${score}%).${pairHint} Verify translation provenance and attribution.`;
           needsReview = true;
-        } else if (embCosine >= 0.86) {
+        } else if (embCosine >= 0.86 || (localSemCosine >= 0.78 && uniJaccard >= 0.25)) {
           // Strict rule: high semantic cosine alone does NOT conclude plagiarism — marked semantic & needsReview!
           type = 'semantic';
-          score = Math.round(embCosine * 100);
-          confidence = Math.round(Math.min(75, embCosine * 78));
-          algorithms.push('Semantic Embedding Cosine (gemini-embedding-2)');
+          score = Math.round(Math.max(embCosine, localSemCosine) * 100);
+          confidence = Math.round(Math.min(75, Math.max(embCosine, localSemCosine) * 78));
+          algorithms.push('Local Multilingual Semantic Vectorizer (Zero-Cost)');
           explanation = `High conceptual/semantic similarity (${score}%) without verbatim lexical copying. Shared domain topic alone does not establish plagiarism—manual review required.`;
           needsReview = true;
         }
@@ -615,6 +1029,28 @@ export function compareDocumentAgainstSources(
             algorithms,
             explanation,
             needsReview,
+            diacriticNormalizationTriggered: diacriticTriggered,
+            alignedConceptPairs:
+              crossLangDetail.matchedPairs.length > 0 ? crossLangDetail.matchedPairs : undefined,
+            metrics: {
+              exactContainment,
+              lcsPercent: Math.round(lcs * 100),
+              editSimilarityPercent: Math.round(editSim * 100),
+              triGramJaccardPercent: Math.round(triJaccard * 100),
+              uniGramJaccardPercent: Math.round(uniJaccard * 100),
+              fingerprintOverlapPercent: Math.round(fpOverlap * 100),
+              simHashSimilarityPercent: Math.round(simHashSim * 100),
+              smithWatermanPercent: Math.round(swNorm * 100),
+              bm25Score: bm25Score > 0 ? Number(bm25Score.toFixed(2)) : undefined,
+              localSemanticCosinePercent: Math.round(localSemCosine * 100),
+              rrfScore: rrfScore > 0 ? rrfScore : undefined,
+              diacriticFoldedSimilarityPercent: diacriticFuzzy.triggered
+                ? Math.round(Math.max(diacriticFuzzy.lcs, diacriticFuzzy.triJaccard) * 100)
+                : undefined,
+              crossLanguageAlignmentPercent:
+                crossLangLex > 0 ? Math.round(crossLangLex * 100) : undefined,
+              embeddingCosinePercent: embCosine > 0 ? Math.round(embCosine * 100) : undefined,
+            },
           };
         }
       }
@@ -652,6 +1088,10 @@ export function compareDocumentAgainstSources(
           excludedByRules: [],
           isExcluded: false,
           needsReview: bestCandidate.needsReview,
+          algorithmMetrics: bestCandidate.metrics,
+          alignedConceptPairs: bestCandidate.alignedConceptPairs,
+          diacriticNormalizationTriggered: bestCandidate.diacriticNormalizationTriggered,
+          reviewerVerdict: 'pending',
         });
       }
     }

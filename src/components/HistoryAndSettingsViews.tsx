@@ -1,8 +1,14 @@
-import React from 'react';
-import { Trash2, FolderOpen } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Download, FolderOpen, Trash2, Upload } from 'lucide-react';
 import { FullScanReport } from '../types/integrity';
-import { StoredScanEntry, UserSettings } from '../utils/historyStore';
+import {
+  createPortableAuditBundle,
+  StoredScanEntry,
+  UserSettings,
+  verifyAndImportPortableBundle,
+} from '../utils/historyStore';
 import { UiLang } from '../utils/i18n';
+import { localizeAiClassification } from '../utils/reportLocalization';
 
 interface ScanHistoryViewProps {
   uiLang: UiLang;
@@ -12,6 +18,7 @@ interface ScanHistoryViewProps {
   onLoadReport: (report: FullScanReport) => void;
   onDeleteOne: (scanId: string) => void;
   onClearAll: () => void;
+  onHistoryImported?: (entries: StoredScanEntry[]) => void;
 }
 
 export const ScanHistoryView: React.FC<ScanHistoryViewProps> = ({
@@ -22,61 +29,139 @@ export const ScanHistoryView: React.FC<ScanHistoryViewProps> = ({
   onLoadReport,
   onDeleteOne,
   onClearAll,
+  onHistoryImported,
 }) => {
+  const isVi = uiLang === 'vi';
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [bundleNotice, setBundleNotice] = useState<string | null>(null);
+
+  const handleExportBundle = async () => {
+    if (history.length === 0) return;
+    const bundle = await createPortableAuditBundle(history);
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `academic-integrity-bundle-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setBundleNotice(
+      isVi
+        ? `Đã xuất gói kiểm định di động (${bundle.entryCount} báo cáo · SHA-256: ${bundle.sha256Checksum.slice(0, 12)}…).`
+        : `Exported portable audit bundle (${bundle.entryCount} report(s) · SHA-256: ${bundle.sha256Checksum.slice(0, 12)}…).`
+    );
+  };
+
+  const handleImportBundle = async (file: File) => {
+    const raw = await file.text();
+    const result = await verifyAndImportPortableBundle(raw);
+    if (!result.ok) {
+      setBundleNotice(
+        isVi
+          ? `Không thể nhập gói kiểm định: ${result.error}`
+          : `Bundle import failed: ${result.error}`
+      );
+      return;
+    }
+    onHistoryImported?.(result.entries);
+    setBundleNotice(
+      isVi
+        ? `Đã xác minh SHA-256 và nhập thành công ${result.importedCount} báo cáo vào bộ nhớ cục bộ.`
+        : `Verified SHA-256 checksum and imported ${result.importedCount} report(s) into local browser storage.`
+    );
+  };
+
   return (
     <div className="space-y-5">
-      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-            {uiLang === 'vi' ? 'Lịch sử Kiểm tra Cục bộ (Tùy chọn)' : 'Local Opt-In Scan History'}
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            {uiLang === 'vi'
-              ? 'Theo nguyên tắc Privacy by Design, hệ thống không lưu tài liệu lâu dài trên máy chủ. Lịch sử chỉ lưu trên trình duyệt của bạn khi được bật.'
-              : 'By Privacy by Design, manuscripts are never persisted on the server by default. History is stored exclusively in your browser only when opted in, and Private Scans are never recorded.'}
-          </p>
-        </div>
-        <div className="flex items-center gap-3">
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+              {isVi ? 'Lịch sử Kiểm tra Cục bộ & Gói Kiểm định Di động' : 'Local Opt-In Scan History & Portable Audit Bundles'}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {isVi
+                ? 'Theo nguyên tắc Privacy by Design, hệ thống không lưu tài liệu trên máy chủ. Bạn có thể xuất hoặc nhập gói báo cáo JSON có mã kiểm toàn vẹn SHA-256 để chia sẻ trong hội đồng.'
+                : 'By Privacy by Design, manuscripts are never persisted on the server. Export or import SHA-256 verified portable JSON audit bundles to archive or share committee reviews without cloud storage.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={saveHistoryOptIn}
+                onChange={(e) => onToggleOptIn(e.target.checked)}
+                className="accent-blue-700"
+              />
+              {isVi ? 'Tự động lưu cục bộ' : 'Auto-save non-private scans locally'}
+            </label>
             <input
-              type="checkbox"
-              checked={saveHistoryOptIn}
-              onChange={(e) => onToggleOptIn(e.target.checked)}
-              className="accent-blue-700"
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                if (f) handleImportBundle(f);
+                e.target.value = '';
+              }}
             />
-            {uiLang === 'vi' ? 'Tự động lưu cục bộ' : 'Auto-save non-private scans locally'}
-          </label>
-          {history.length > 0 && (
             <button
               type="button"
-              onClick={onClearAll}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-300 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
             >
-              <Trash2 className="w-3.5 h-3.5" />
-              {uiLang === 'vi' ? 'Xóa toàn bộ' : 'Purge All'}
+              <Upload className="w-3.5 h-3.5" />
+              {isVi ? 'Nhập Gói JSON' : 'Import Bundle'}
             </button>
-          )}
+            <button
+              type="button"
+              disabled={history.length === 0}
+              onClick={handleExportBundle}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-blue-300 dark:border-blue-800 text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 disabled:opacity-40 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {isVi ? 'Xuất Gói SHA-256' : 'Export Portable Bundle'}
+            </button>
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearAll}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-300 dark:border-red-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {isVi ? 'Xóa toàn bộ' : 'Purge All'}
+              </button>
+            )}
+          </div>
         </div>
+        {bundleNotice && (
+          <div className="text-xs bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-slate-700 dark:text-slate-300">
+            {bundleNotice}
+          </div>
+        )}
       </section>
 
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         {history.length === 0 ? (
           <div className="p-10 text-center text-xs text-slate-500 dark:text-slate-400">
-            {uiLang === 'vi'
-              ? 'Chưa có lịch sử kiểm tra nào được lưu trên trình duyệt này.'
-              : 'No scans saved in browser storage. Run a Full Document Scan and click “Save Locally” or enable auto-save above.'}
+            {isVi
+              ? 'Chưa có lịch sử kiểm tra nào được lưu trên trình duyệt này. Chạy Quét Toàn diện rồi nhấn “Lưu lịch sử” hoặc nhập Gói Kiểm định JSON ở trên.'
+              : 'No scans saved in browser storage. Run a Full Document Scan and click “Save Locally”, or import a Portable Audit Bundle above.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
-                  <th className="py-3 px-4 font-medium">Document</th>
-                  <th className="py-3 px-3 font-medium">Mode / Lang</th>
-                  <th className="py-3 px-3 font-medium text-right">Similarity</th>
-                  <th className="py-3 px-3 font-medium text-right">AI Signal</th>
-                  <th className="py-3 px-3 font-medium">Saved</th>
-                  <th className="py-3 px-4 font-medium text-right">Actions</th>
+                  <th className="py-3 px-4 font-medium">{isVi ? 'Tài liệu' : 'Document'}</th>
+                  <th className="py-3 px-3 font-medium">{isVi ? 'Chế độ / Ngôn ngữ' : 'Mode / Lang'}</th>
+                  <th className="py-3 px-3 font-medium text-right">{isVi ? 'Tương đồng' : 'Similarity'}</th>
+                  <th className="py-3 px-3 font-medium text-right">{isVi ? 'Tín hiệu AI' : 'AI Signal'}</th>
+                  <th className="py-3 px-3 font-medium">{isVi ? 'Thời gian lưu' : 'Saved'}</th>
+                  <th className="py-3 px-4 font-medium text-right">{isVi ? 'Thao tác' : 'Actions'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -85,7 +170,7 @@ export const ScanHistoryView: React.FC<ScanHistoryViewProps> = ({
                     <td className="py-3 px-4 font-medium text-slate-900 dark:text-slate-100">
                       {item.title}
                       <span className="block text-[11px] font-normal text-slate-500 tabular-nums">
-                        {item.wordCount.toLocaleString()} words
+                        {item.wordCount.toLocaleString()} {isVi ? 'từ' : 'words'}
                       </span>
                     </td>
                     <td className="py-3 px-3 text-slate-600 dark:text-slate-300 uppercase">
@@ -95,10 +180,11 @@ export const ScanHistoryView: React.FC<ScanHistoryViewProps> = ({
                       {item.adjustedSimilarity}% <span className="text-slate-400">({item.overallSimilarity}%)</span>
                     </td>
                     <td className="py-3 px-3 text-right font-mono tabular-nums">
-                      {item.aiSignalScore ?? 'N/A'} · {item.aiClassification}
+                      {item.aiSignalScore ?? 'N/A'} ·{' '}
+                      {localizeAiClassification(item.aiClassification as any, uiLang)}
                     </td>
                     <td className="py-3 px-3 text-slate-500 font-mono text-[11px]">
-                      {new Date(item.savedAt).toLocaleString()}
+                      {new Date(item.savedAt).toLocaleString(isVi ? 'vi-VN' : 'en-US')}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap space-x-2">
                       <button
@@ -106,7 +192,7 @@ export const ScanHistoryView: React.FC<ScanHistoryViewProps> = ({
                         onClick={() => onLoadReport(item.report)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
                       >
-                        <FolderOpen className="w-3.5 h-3.5" /> Open
+                        <FolderOpen className="w-3.5 h-3.5" /> {isVi ? 'Mở' : 'Open'}
                       </button>
                       <button
                         type="button"

@@ -53,17 +53,28 @@ interface DocumentInputPanelProps {
   error: string | null;
   onStartAnalysis: () => void;
   focusLabel?: string;
+  browserLocalOnly?: boolean;
+  setBrowserLocalOnly?: (v: boolean) => void;
+  localRepoCount?: number;
+  isOnline?: boolean;
 }
 
-const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; scope: string }> = [
-  { id: 'user_corpus', label: 'Uploaded Reference Docs', scope: 'Full Text (Local)' },
-  { id: 'semantic_scholar', label: 'Semantic Scholar', scope: 'Dual-Mode Public / API Key' },
-  { id: 'openalex', label: 'OpenAlex', scope: 'Metadata & Abstracts' },
-  { id: 'crossref', label: 'Crossref', scope: 'DOI & Metadata' },
-  { id: 'core', label: 'CORE', scope: 'Open Repository Abstracts' },
-  { id: 'arxiv', label: 'arXiv', scope: 'Preprint Abstracts' },
-  { id: 'europe_pmc', label: 'Europe PMC / PubMed', scope: 'Biomedical Abstracts' },
-  { id: 'google_search_grounding', label: 'Google Search Grounding', scope: 'Public Web Snippets' },
+const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; scope: string; blockedPaid?: boolean }> = [
+  { id: 'user_corpus', label: 'Uploaded Reference Docs', scope: 'Full Text (Local · $0)' },
+  { id: 'local_repository', label: 'IndexedDB Local Repository', scope: 'Offline BM25 + SimHash ($0)' },
+  { id: 'semantic_scholar', label: 'Semantic Scholar', scope: 'Dual-Mode Public ($0)' },
+  { id: 'openalex', label: 'OpenAlex', scope: 'Metadata & Abstracts ($0)' },
+  { id: 'crossref', label: 'Crossref', scope: 'DOI & Metadata ($0)' },
+  { id: 'core', label: 'CORE', scope: 'Open Repository ($0)' },
+  { id: 'doaj', label: 'DOAJ v3', scope: 'Open Access Journals ($0)' },
+  { id: 'zenodo', label: 'Zenodo (CERN)', scope: 'Open Science Papers ($0)' },
+  { id: 'hal', label: 'HAL Open Science', scope: 'Open Archives ($0)' },
+  { id: 'openaire', label: 'OpenAIRE Graph', scope: 'Global Open Research ($0)' },
+  { id: 'arxiv', label: 'arXiv', scope: 'Preprint Abstracts ($0)' },
+  { id: 'europe_pmc', label: 'Europe PMC / PubMed', scope: 'Biomedical Abstracts ($0)' },
+  { id: 'wikipedia_vi', label: 'Wikipedia (Tiếng Việt)', scope: 'Open Encyclopedia ($0)' },
+  { id: 'wikipedia_en', label: 'Wikipedia (English)', scope: 'Open Encyclopedia ($0)' },
+  { id: 'google_search_grounding', label: 'Google Search Grounding', scope: 'BLOCKED (Zero-Cost Guard)', blockedPaid: true },
 ];
 
 export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
@@ -92,6 +103,10 @@ export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
   error,
   onStartAnalysis,
   focusLabel,
+  browserLocalOnly = false,
+  setBrowserLocalOnly,
+  localRepoCount = 0,
+  isOnline = true,
 }) => {
   const t = UI_STRINGS[uiLang];
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -385,7 +400,7 @@ export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
           {/* Main Manuscript Textarea */}
           <div>
             <label htmlFor="manuscript-textarea" className="sr-only">
-              Manuscript text
+              {uiLang === 'vi' ? 'Nội dung bản thảo' : 'Manuscript text'}
             </label>
             <textarea
               id="manuscript-textarea"
@@ -477,13 +492,36 @@ export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
                 </span>
               </span>
             </label>
+            {setBrowserLocalOnly && (
+              <label className="flex items-start gap-2.5 cursor-pointer border-t border-slate-200 dark:border-slate-800 pt-2">
+                <input
+                  type="checkbox"
+                  checked={browserLocalOnly || !isOnline}
+                  disabled={!isOnline}
+                  onChange={(e) => setBrowserLocalOnly(e.target.checked)}
+                  className="mt-0.5 accent-emerald-700"
+                />
+                <span className="text-xs">
+                  <span className="font-semibold text-emerald-800 dark:text-emerald-300">
+                    {uiLang === 'vi'
+                      ? 'Chạy 100% trên Trình duyệt (Offline / Browser-Local)'
+                      : 'Run 100% In-Browser (Offline / Local-First)'}
+                  </span>
+                  <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {uiLang === 'vi'
+                      ? `Thực thi toàn bộ 7 tầng phân tích trực tiếp trên thiết bị (0đ, không gọi máy chủ, tự động dùng ${localRepoCount} tài liệu trong Kho IndexedDB).`
+                      : `Executes all 7 stages locally inside your browser ($0, zero server calls, automatically checks ${localRepoCount} IndexedDB local docs).`}
+                  </span>
+                </span>
+              </label>
+            )}
           </div>
 
           {/* Reference Corpus & Source Selection */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                {uiLang === 'vi' ? 'Nguồn đối chiếu' : 'Comparison Sources'}
+                {uiLang === 'vi' ? 'Nguồn đối chiếu (0 USD)' : 'Comparison Sources ($0 Free)'}
               </span>
               <button
                 type="button"
@@ -494,22 +532,43 @@ export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
                 {uiLang === 'vi' ? `Thêm tài liệu mẫu (${referenceDocuments.length})` : `Add Ref Doc (${referenceDocuments.length})`}
               </button>
             </div>
-            <div className="grid grid-cols-1 gap-1.5 text-xs">
-              {SOURCE_PROVIDERS.map((sp) => (
-                <label key={sp.id} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300">
-                  <span className="flex items-center gap-2 min-w-0">
-                    <input
-                      type="checkbox"
-                      checked={enabledSources.includes(sp.id)}
-                      disabled={sp.id !== 'user_corpus' && (privateScanMode || !externalApiConsent)}
-                      onChange={() => toggleSource(sp.id)}
-                      className="accent-blue-700"
-                    />
-                    <span className="truncate">{sp.label}</span>
-                  </span>
-                  <span className="text-[11px] text-slate-400 whitespace-nowrap">{sp.scope}</span>
-                </label>
-              ))}
+            <div className="grid grid-cols-1 gap-1.5 text-xs max-h-48 overflow-y-auto pr-1">
+              {SOURCE_PROVIDERS.map((sp) => {
+                const isLocal = sp.id === 'user_corpus' || sp.id === 'local_repository';
+                const disabled =
+                  Boolean(sp.blockedPaid) ||
+                  (!isLocal && (privateScanMode || !externalApiConsent || browserLocalOnly || !isOnline));
+                return (
+                  <label
+                    key={sp.id}
+                    className={`flex items-center justify-between gap-2 ${
+                      sp.blockedPaid
+                        ? 'text-slate-400 dark:text-slate-500 line-through'
+                        : 'text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={!sp.blockedPaid && enabledSources.includes(sp.id)}
+                        disabled={disabled}
+                        onChange={() => !sp.blockedPaid && toggleSource(sp.id)}
+                        className="accent-blue-700"
+                      />
+                      <span className="truncate">
+                        {sp.id === 'local_repository' ? `${sp.label} (${localRepoCount})` : sp.label}
+                      </span>
+                    </span>
+                    <span
+                      className={`text-[10px] whitespace-nowrap ${
+                        sp.blockedPaid ? 'text-red-500 font-mono no-underline' : 'text-slate-400'
+                      }`}
+                    >
+                      {sp.scope}
+                    </span>
+                  </label>
+                );
+              })}
             </div>
           </div>
 
@@ -587,17 +646,21 @@ export const DocumentInputPanel: React.FC<DocumentInputPanelProps> = ({
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          {privateScanMode
+          {browserLocalOnly || !isOnline
             ? uiLang === 'vi'
-              ? 'Đang bật Quét Riêng tư — 0 byte gửi ra bên ngoài.'
-              : 'Private Scan Mode active — zero bytes leave this server.'
+              ? 'Chế độ 100% Trình duyệt Cục bộ / Ngoại tuyến — $0.00 chi phí API, 0 byte rời thiết bị.'
+              : '100% Browser Local / Offline Mode — $0.00 API cost, zero bytes leave your device.'
+            : privateScanMode
+            ? uiLang === 'vi'
+              ? 'Đang bật Quét Riêng tư — $0.00 chi phí API, 0 byte gửi ra bên ngoài.'
+              : 'Private Scan Mode active — $0.00 API cost, zero bytes leave this server.'
             : externalApiConsent
             ? uiLang === 'vi'
-              ? 'Sẽ đối chiếu tài liệu cục bộ + Semantic Scholar (Dual-Mode) / OpenAlex / Crossref / CORE / arXiv / Europe PMC + Gemini (store=false).'
-              : 'Will check local corpus + Semantic Scholar (Dual-Mode), OpenAlex, Crossref, CORE, arXiv, Europe PMC + Gemini (store=false).'
+              ? 'Chế độ Zero-Cost Verified ($0.00): đối chiếu Kho cục bộ + các API Học thuật Mở miễn phí (OpenAlex, Crossref, Semantic Scholar Public, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia). Mọi API trả phí bị khóa cứng.'
+              : 'Zero-Cost Verified ($0.00): checks local repo + free open registries (OpenAlex, Crossref, Semantic Scholar Public, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia). Paid endpoints hard-blocked.'
             : uiLang === 'vi'
-            ? 'Chỉ kiểm tra cục bộ. Đánh dấu đồng ý ở trên để kích hoạt truy xuất nguồn học thuật mở.'
-            : 'Local analysis only. Check External API Consent above to enable open academic registries.'}
+            ? 'Chỉ kiểm tra cục bộ ($0.00). Đánh dấu đồng ý ở trên để kích hoạt truy xuất nguồn học thuật mở miễn phí.'
+            : 'Local analysis only ($0.00). Check External API Consent above to enable free open academic registries.'}
         </p>
         <button
           type="button"

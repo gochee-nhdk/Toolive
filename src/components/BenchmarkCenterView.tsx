@@ -34,13 +34,13 @@ export const BenchmarkCenterView: React.FC<BenchmarkCenterViewProps> = ({ uiLang
         <div className="space-y-1 max-w-3xl">
           <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             {uiLang === 'vi'
-              ? 'Trung tâm Kiểm định Hiệu suất Khoa học & 14 Cổng Chất lượng'
-              : 'Scientific Benchmark Center & 14 Quality Gates'}
+              ? 'Trung tâm Kiểm định Hiệu suất Khoa học & 16 Cổng Chất lượng'
+              : 'Scientific Benchmark Center & 16 Quality Gates'}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {uiLang === 'vi'
-              ? 'Thực thi trực tiếp bộ kiểm định gồm 12 nhóm đạo văn, phân tách rõ nhóm Tiếng Việt / Tiếng Anh, phân tích tín hiệu AI, kiểm thử bảo mật và kiểm tra trích dẫn. Tuyệt đối không dùng trung bình để che giấu nhóm đạt điểm thấp.'
-              : 'Executes live deterministic tests across all 12 Plagiarism categories, EN/VI separated cohorts, stylometric AI-signal benchmarks, security probes, and citation cross-checks. Zero fabricated metrics; low-performing cohorts are reported transparently without average-masking.'}
+              ? 'Thực thi trực tiếp bộ kiểm định gồm 12 nhóm đạo văn, phân tách rõ nhóm Tiếng Việt (luận văn, báo cáo thực tập, tiểu luận) / Tiếng Anh, phân tích tín hiệu AI đa lớp, kiểm định tuân thủ 0đ (QG-15) và Hybrid Retrieval cục bộ (QG-16).'
+              : 'Executes live deterministic tests across all 12 Plagiarism categories, EN/VI separated cohorts, multi-layer AI stylometrics, security probes, Zero-Cost Compliance (QG-15), and Local Hybrid Retrieval (QG-16). Zero fabricated metrics.'}
           </p>
         </div>
         <button
@@ -80,11 +80,11 @@ export const BenchmarkCenterView: React.FC<BenchmarkCenterViewProps> = ({ uiLang
             <span className="font-mono tabular-nums">{report.totalProcessingTimeMs}ms</span> at {report.runAt}.
           </div>
 
-          {/* 14 Quality Gates Table */}
+          {/* 16 Quality Gates Table */}
           <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                14 Quality Gates Audit Matrix
+                {uiLang === 'vi' ? 'Ma trận 16 Cổng Chất lượng (Quality Gates)' : '16 Quality Gates Audit Matrix'}
               </h3>
               <span className="text-xs font-mono tabular-nums text-slate-500 whitespace-nowrap">
                 PASS: {report.qualityGates.filter((g) => g.status === 'PASS').length} · PARTIAL:{' '}
@@ -203,6 +203,55 @@ export const BenchmarkCenterView: React.FC<BenchmarkCenterViewProps> = ({ uiLang
                 </div>
               </div>
             ))}
+          </section>
+
+          {/* Honest Commercial-Reference Methodology Comparison (Zero Fabricated Third-Party Scores) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-3">
+            <div>
+              <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {uiLang === 'vi'
+                  ? 'Đối chiếu Kiến trúc Minh bạch với Công cụ Thương mại (Không giả lập điểm bên thứ ba)'
+                  : 'Transparent Architectural Comparison vs. Commercial Systems (Zero Fabricated Third-Party Scores)'}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                {uiLang === 'vi'
+                  ? 'So sánh trung thực phạm vi kỹ thuật, chi phí và giới hạn truy cập dữ liệu. Hệ thống tuyệt đối không tự bịa điểm số F1/AUC của Turnitin, iThenticate, GPTZero hay Originality.ai.'
+                  : 'Honest architectural scope, cost, and corpus comparison. Third-party proprietary benchmarks (Turnitin, iThenticate, GPTZero, Originality.ai) are never fabricated or guessed.'}
+              </p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500">
+                    <th className="py-2 pr-3 font-medium">{uiLang === 'vi' ? 'Tiêu chí' : 'Dimension'}</th>
+                    <th className="py-2 px-3 font-medium">{uiLang === 'vi' ? 'Academic Integrity Pro (v2 Zero-Cost)' : 'Academic Integrity Pro (v2 Zero-Cost)'}</th>
+                    <th className="py-2 pl-3 font-medium">{uiLang === 'vi' ? 'Công cụ thương mại đóng (Turnitin / GPTZero...)' : 'Closed Commercial Tools (Turnitin / GPTZero...)'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
+                  <tr>
+                    <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">{uiLang === 'vi' ? 'Chi phí API / Bản quyền bắt buộc' : 'Mandatory API / License Cost'}</td>
+                    <td className="py-2 px-3 text-emerald-700 dark:text-emerald-400 font-semibold">$0.00 USD (Zero-Cost Verified)</td>
+                    <td className="py-2 pl-3">{uiLang === 'vi' ? 'Thuê bao tổ chức hoặc tính phí theo tín chỉ' : 'Institutional subscription or per-credit billing'}</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">{uiLang === 'vi' ? 'Quyền riêng tư & Chạy Ngoại tuyến' : 'Privacy & Offline Capability'}</td>
+                    <td className="py-2 px-3">{uiLang === 'vi' ? 'Chạy 100% cục bộ trên trình duyệt (PWA + IndexedDB), 0 lưu trữ máy chủ' : '100% local/offline browser execution (PWA + IndexedDB), zero server retention'}</td>
+                    <td className="py-2 pl-3">{uiLang === 'vi' ? 'Bắt buộc tải bản thảo lên máy chủ đám mây' : 'Requires uploading manuscripts to vendor cloud servers'}</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">{uiLang === 'vi' ? 'Phạm vi Kho dữ liệu đối chiếu' : 'Searchable Source Corpus Scope'}</td>
+                    <td className="py-2 px-3">{uiLang === 'vi' ? 'Kho cục bộ IndexedDB + 11 nguồn học thuật mở hợp pháp (OpenAlex, Crossref, S2, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia)' : 'Local IndexedDB repo + 11 legal open registries (OpenAlex, Crossref, S2, CORE, DOAJ, Zenodo, HAL, OpenAIRE, arXiv, Europe PMC, Wikipedia)'}</td>
+                    <td className="py-2 pl-3">{uiLang === 'vi' ? 'Có hợp đồng truy cập kho bài nộp đóng & toàn văn nhà xuất bản trả phí (lợi thế dữ liệu độc quyền)' : 'Licensed closed student repositories & paywalled publisher full-text (proprietary corpus advantage)'}</td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 pr-3 font-medium text-slate-900 dark:text-slate-100">{uiLang === 'vi' ? 'Minh bạch thuật toán & Tiếng Việt' : 'Algorithmic Transparency & Vietnamese'}</td>
+                    <td className="py-2 px-3">{uiLang === 'vi' ? 'Mở hoàn toàn (BM25, SimHash, Smith-Waterman, LCS, EN↔VI, 4 bộ đo AI + độ bất định ±)' : 'Fully inspectable (BM25, SimHash, Smith-Waterman, LCS, EN↔VI, 4 AI sub-detectors + uncertainty ±)'}</td>
+                    <td className="py-2 pl-3">{uiLang === 'vi' ? 'Hộp đen độc quyền; thường báo dương tính giả cao với tiếng Việt/ESL' : 'Proprietary black-box models; known elevated FPR on ESL/Vietnamese'}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </section>
         </>
       )}

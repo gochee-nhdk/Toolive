@@ -54,12 +54,19 @@ export type HighlightCategory =
 
 export type SourceProviderId =
   | 'user_corpus'
+  | 'local_repository'
   | 'crossref'
   | 'openalex'
   | 'arxiv'
   | 'europe_pmc'
   | 'core'
   | 'doaj'
+  | 'zenodo'
+  | 'hal'
+  | 'openaire'
+  | 'unpaywall'
+  | 'wikipedia_vi'
+  | 'wikipedia_en'
   | 'semantic_scholar'
   | 'google_search_grounding';
 
@@ -198,6 +205,31 @@ export interface StructuredDocument {
   promptInjectionSignals: string[];
 }
 
+export interface CrossLanguageConceptPair {
+  conceptKey: string;
+  manuscriptTerm: string;
+  sourceTerm: string;
+}
+
+export interface PlagiarismMatchAlgorithmMetrics {
+  exactContainment: boolean;
+  lcsPercent: number;
+  editSimilarityPercent: number;
+  triGramJaccardPercent: number;
+  uniGramJaccardPercent: number;
+  fingerprintOverlapPercent: number;
+  simHashSimilarityPercent?: number;
+  smithWatermanPercent?: number;
+  bm25Score?: number;
+  localSemanticCosinePercent?: number;
+  rrfScore?: number;
+  diacriticFoldedSimilarityPercent?: number;
+  crossLanguageAlignmentPercent?: number;
+  embeddingCosinePercent?: number;
+}
+
+export type ReviewerVerdict = 'pending' | 'confirmed' | 'acceptable';
+
 export interface PlagiarismMatch {
   id: string;
   sourceId: string;
@@ -207,7 +239,13 @@ export interface PlagiarismMatch {
   sourceUrl?: string;
   sourceDoi?: string;
   sourceProvider: SourceProviderId;
-  scopeChecked: 'Full Text (User Corpus)' | 'Abstract & Metadata' | 'Web Snippet (Grounded)' | 'Metadata Only';
+  scopeChecked:
+    | 'Full Text (User Corpus)'
+    | 'Full Text (Local Repository)'
+    | 'Abstract & Metadata'
+    | 'Open Encyclopedia (Wikipedia)'
+    | 'Web Snippet (Grounded)'
+    | 'Metadata Only';
   similarityType: SimilarityType;
   similarityScore: number; // 0-100 for this segment
   confidence: number; // 0-100
@@ -222,6 +260,11 @@ export interface PlagiarismMatch {
   excludedByRules: string[];
   isExcluded: boolean;
   needsReview: boolean;
+  algorithmMetrics?: PlagiarismMatchAlgorithmMetrics;
+  alignedConceptPairs?: CrossLanguageConceptPair[];
+  diacriticNormalizationTriggered?: boolean;
+  reviewerVerdict?: ReviewerVerdict;
+  reviewerNote?: string;
 }
 
 export interface PlagiarismReport {
@@ -263,6 +306,10 @@ export interface StylometricFeatures {
   semanticRedundancyScore: number;
   formulaicTransitionDensity: number;
   authorshipConsistencyDrift: number;
+  compressionRatio?: number; // Real LZ77-style algorithmic redundancy ratio (0..1)
+  zipfTailRatio?: number; // Proportion of rare/tail tokens (frequency <= 2)
+  ngramSurprisalProxy?: number; // Local character-trigram self-surprisal (NOT neural LM perplexity)
+  vietnameseCompoundDensity?: number; // Vietnamese polysyllabic/academic compound ratio
   perplexityStatus: 'not_computed_no_local_lm_logits';
 }
 
@@ -281,11 +328,24 @@ export interface SegmentAISignal {
   excerpt: string;
 }
 
+export interface AISubDetectorSignal {
+  id: string;
+  name: string;
+  layer: string;
+  score: number; // 0..100
+  weight: number;
+  rationale: string;
+}
+
 export interface AIContentReport {
   classification: AISignalClassification;
   aiSignalScore: number | null; // 0-100 uncalibrated signal score (never falsely called calibrated probability)
   isCalibratedProbability: boolean;
   confidence: number; // 0-100
+  modelAgreementPercent?: number; // Agreement across independent local stylometric/statistical sub-detectors
+  uncertaintyMargin?: number; // +/- uncertainty band around signal score
+  subDetectorSignals?: AISubDetectorSignal[];
+  vietnamesePipelineApplied?: boolean;
   analyzedWordCount: number;
   coverageRatio: number; // 0-100
   stylometrics: StylometricFeatures;
@@ -416,6 +476,10 @@ export interface FullScanReport {
   evidenceBackedConclusion: string;
   exclusionsApplied: ExclusionOptions;
   rawText: string;
+  zeroCostVerified?: boolean;
+  executionEnvironment?: 'browser_local_offline' | 'server_local_first' | 'server_hybrid_free';
+  costGuardStatus?: string;
+  estimatedBillableCostUsd?: number;
 }
 
 export interface BenchmarkMetrics {

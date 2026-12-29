@@ -1,6 +1,7 @@
 import {
   AIContentReport,
   AISignalClassification,
+  AISubDetectorSignal,
   DocumentType,
   SegmentAISignal,
   StructuredDocument,
@@ -61,6 +62,19 @@ const VI_FORMULAIC_PHRASES = [
   'đây là một yếu tố then chốt',
   'trong kỷ nguyên số hóa',
   'từ những phân tích trên có thể thấy',
+  'như đã đề cập ở trên',
+  'tổng kết lại có thể nhận thấy',
+  'trong bức tranh tổng thể',
+  'không chỉ dừng lại ở đó',
+  'tạo nền tảng vững chắc cho',
+  'mang tính đột phá cao',
+];
+
+const VI_ACADEMIC_COMPOUNDS = [
+  'nghiên cứu', 'phân tích', 'đánh giá', 'khảo sát', 'thực nghiệm', 'kết quả', 'phương pháp',
+  'dữ liệu', 'mô hình', 'hệ thống', 'giáo dục', 'chuyển đổi', 'liêm chính', 'học thuật',
+  'trích dẫn', 'tài liệu', 'sinh viên', 'giảng viên', 'doanh nghiệp', 'phát triển', 'chính sách',
+  'tác động', 'tương quan', 'hồi quy', 'thống kê', 'định lượng', 'định tính', 'năng lực',
 ];
 
 const SUBORDINATION_MARKERS = new Set([
@@ -137,6 +151,63 @@ function computeYulesK(tokens: string[]): number {
   }
   const k = 10000 * ((m2 - n) / (n * n));
   return Number(Math.max(0, k).toFixed(2));
+}
+
+/**
+ * Deterministic LZ77-style algorithmic compression ratio (pure JS, browser + Node compatible).
+ * Lower ratio = higher structural repetitiveness / predictability (real algorithmic redundancy proxy).
+ */
+export function computeLzCompressionRatio(rawText: string): number {
+  const s = rawText.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 4000);
+  if (s.length < 40) return 1;
+  const windowSize = 256;
+  let encodedUnits = 0;
+  let i = 0;
+  while (i < s.length) {
+    const startWin = Math.max(0, i - windowSize);
+    let bestLen = 0;
+    const maxLook = Math.min(24, s.length - i);
+    for (let j = startWin; j < i; j++) {
+      let l = 0;
+      while (l < maxLook && s[j + l] === s[i + l]) l++;
+      if (l > bestLen) bestLen = l;
+    }
+    if (bestLen >= 4) {
+      encodedUnits += 2; // (offset, length) token cost
+      i += bestLen;
+    } else {
+      encodedUnits += 1;
+      i += 1;
+    }
+  }
+  return Number(Math.min(1, encodedUnits / s.length).toFixed(4));
+}
+
+/**
+ * Local character-trigram self-surprisal (bits/char) — transparently a local empirical n-gram entropy proxy,
+ * NOT neural language model perplexity.
+ */
+function computeLocalCharTrigramSurprisal(rawText: string): number {
+  const s = rawText.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 4000);
+  if (s.length < 20) return 0;
+  const triCounts = new Map<string, number>();
+  const biCounts = new Map<string, number>();
+  for (let i = 0; i <= s.length - 3; i++) {
+    const bi = s.slice(i, i + 2);
+    const tri = s.slice(i, i + 3);
+    biCounts.set(bi, (biCounts.get(bi) ?? 0) + 1);
+    triCounts.set(tri, (triCounts.get(tri) ?? 0) + 1);
+  }
+  let surprisalSum = 0;
+  let count = 0;
+  for (let i = 0; i <= s.length - 3; i++) {
+    const bi = s.slice(i, i + 2);
+    const tri = s.slice(i, i + 3);
+    const p = (triCounts.get(tri) ?? 1) / Math.max(1, biCounts.get(bi) ?? 1);
+    surprisalSum += -Math.log2(Math.max(1e-6, p));
+    count++;
+  }
+  return count > 0 ? Number((surprisalSum / count).toFixed(4)) : 0;
 }
 
 export function computeStylometricFeatures(
@@ -236,6 +307,21 @@ export function computeStylometricFeatures(
     authorshipConsistencyDrift = Number(Math.sqrt(varP).toFixed(4));
   }
 
+  const compressionRatio = computeLzCompressionRatio(text);
+  const ngramSurprisalProxy = computeLocalCharTrigramSurprisal(text);
+
+  // Zipfian tail ratio: proportion of unique types occurring <= 2 times
+  let tailCount = 0;
+  for (const c of wordFreq.values()) if (c <= 2) tailCount++;
+  const zipfTailRatio = uniqueSet.size > 0 ? Number((tailCount / uniqueSet.size).toFixed(4)) : 0;
+
+  // Vietnamese polysyllabic academic compound density (per 100 tokens)
+  let viCompoundHits = 0;
+  for (const cmp of VI_ACADEMIC_COMPOUNDS) {
+    if (lowerNorm.includes(cmp)) viCompoundHits++;
+  }
+  const vietnameseCompoundDensity = n > 0 ? Number(((viCompoundHits / n) * 100).toFixed(3)) : 0;
+
   return {
     shannonTokenEntropy,
     shannonCharEntropy,
@@ -253,6 +339,10 @@ export function computeStylometricFeatures(
     semanticRedundancyScore,
     formulaicTransitionDensity,
     authorshipConsistencyDrift,
+    compressionRatio,
+    zipfTailRatio,
+    ngramSurprisalProxy,
+    vietnameseCompoundDensity,
     perplexityStatus: 'not_computed_no_local_lm_logits',
   };
 }
@@ -537,11 +627,124 @@ export function analyzeAIContent(
   const analyzedWords = scoredParas.reduce((acc, p) => acc + p.wordCount, 0);
   const coverageRatio = bodyWordCount > 0 ? Math.min(100, Math.round(((analyzedWords > 0 ? analyzedWords : docEval.signalScore !== null ? bodyWordCount : 0) / bodyWordCount) * 100)) : 0;
 
+  // --- Multi-Layer Independent Sub-Detectors (Layers A-H: Agreement & Uncertainty Estimation) ---
+  const subDetectorSignals: AISubDetectorSignal[] = [];
+  if (docEval.signalScore !== null) {
+    // Sub-Detector 1 (Layer A/B): Sentence Cadence & Rhythm
+    const cadenceScore = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(
+          (stylometrics.burstinessIndex < 0.18
+            ? 78
+            : stylometrics.burstinessIndex < 0.30
+            ? 56
+            : stylometrics.burstinessIndex >= 0.45
+            ? 18
+            : 36) +
+            stylometrics.sentenceStarterUniformity * 30
+        )
+      )
+    );
+    subDetectorSignals.push({
+      id: 'sub_cadence',
+      name: 'Sentence Cadence & Rhythm Analyzer',
+      layer: 'Layer A · Structural Cadence',
+      score: cadenceScore,
+      weight: 0.30,
+      rationale: `Burstiness CV = ${stylometrics.burstinessIndex.toFixed(2)}, starter uniformity = ${(stylometrics.sentenceStarterUniformity * 100).toFixed(0)}%.`,
+    });
+
+    // Sub-Detector 2 (Layer A/B): Lexical Richness & LZ77 Algorithmic Compression
+    const compRatio = stylometrics.compressionRatio ?? 0.72;
+    const lexicalCompressionScore = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(
+          (compRatio < 0.56 ? 76 : compRatio < 0.65 ? 58 : compRatio > 0.76 ? 22 : 38) +
+            (stylometrics.mattr < 0.66 ? 16 : stylometrics.mattr >= 0.78 ? -14 : 0) +
+            (stylometrics.ngramRepetitionRate >= 0.08 ? 12 : 0)
+        )
+      )
+    );
+    subDetectorSignals.push({
+      id: 'sub_compression',
+      name: 'Lexical Entropy & LZ77 Redundancy',
+      layer: 'Layer B · Information Theory',
+      score: lexicalCompressionScore,
+      weight: 0.25,
+      rationale: `LZ77 ratio = ${compRatio.toFixed(2)}, MATTR = ${stylometrics.mattr.toFixed(2)}, Zipf tail = ${((stylometrics.zipfTailRatio ?? 0) * 100).toFixed(0)}%.`,
+    });
+
+    // Sub-Detector 3 (Layer E/F): Multilingual Discourse & Formulaic Cliché Analyzer (EN + VI Specialization)
+    const discourseScore = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(
+          20 +
+            Math.min(62, stylometrics.formulaicTransitionDensity * 14) +
+            (stylometrics.semanticRedundancyScore >= 0.22 ? 15 : 0) -
+            (doc.language === 'vi' || doc.language === 'mixed' ? 8 : 0)
+        )
+      )
+    );
+    subDetectorSignals.push({
+      id: 'sub_discourse',
+      name:
+        doc.language === 'vi' || doc.language === 'mixed'
+          ? 'Vietnamese & Multilingual Academic Discourse Analyzer'
+          : 'English Academic Discourse & Formulaic Analyzer',
+      layer: 'Layer E/F · Discourse Specialization',
+      score: discourseScore,
+      weight: 0.30,
+      rationale: `Formulaic markers = ${stylometrics.formulaicTransitionDensity.toFixed(2)}/100w, adjacent redundancy = ${(stylometrics.semanticRedundancyScore * 100).toFixed(0)}%.`,
+    });
+
+    // Sub-Detector 4 (Layer E): Authorship Drift & Consistency
+    const driftScore = Math.max(
+      0,
+      Math.min(
+        100,
+        Math.round(
+          styleShiftDetected ? 60 : stylometrics.authorshipConsistencyDrift < 0.03 ? 52 : 28
+        )
+      )
+    );
+    subDetectorSignals.push({
+      id: 'sub_drift',
+      name: 'Intra-Document Authorship Consistency',
+      layer: 'Layer E · Authorship Drift',
+      score: driftScore,
+      weight: 0.15,
+      rationale: `Paragraph MATTR drift σ = ${stylometrics.authorshipConsistencyDrift.toFixed(3)} (${styleShiftDetected ? 'shift detected' : 'consistent profile'}).`,
+    });
+  }
+
+  // Compute genuine Sub-Detector Model Agreement (%) and Uncertainty Margin (± pts)
+  let modelAgreementPercent: number | undefined;
+  let uncertaintyMargin: number | undefined;
+  if (subDetectorSignals.length >= 2) {
+    const scores = subDetectorSignals.map((s) => s.score);
+    const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+    const std = Math.sqrt(scores.reduce((acc, v) => acc + (v - mean) ** 2, 0) / scores.length);
+    modelAgreementPercent = Math.max(20, Math.min(98, Math.round(100 - std * 1.4)));
+    uncertaintyMargin = Math.max(6, Math.min(28, Math.round(std * 0.65 + (bodyWordCount < 150 ? 6 : 2))));
+  }
+
+  const vietnamesePipelineApplied = doc.language === 'vi' || doc.language === 'mixed';
+
   return {
     classification: finalClassification,
     aiSignalScore: docEval.signalScore,
     isCalibratedProbability: false, // Honest disclosure: stylometric signal score, not calibrated probability
     confidence: docEval.confidence,
+    modelAgreementPercent,
+    uncertaintyMargin,
+    subDetectorSignals: subDetectorSignals.length > 0 ? subDetectorSignals : undefined,
+    vietnamesePipelineApplied,
     analyzedWordCount: bodyWordCount,
     coverageRatio,
     stylometrics,
@@ -552,10 +755,10 @@ export function analyzeAIContent(
     styleShiftDetected,
     styleShiftDescription,
     limitations: [
-      'Output is an uncalibrated Stylometric AI Signal Score (0–100), NOT a calibrated probability of AI authorship.',
-      'Token-level perplexity is intentionally omitted because true next-token log-probabilities require local white-box LM logits (never fabricated or guessed via prompt).',
+      'Output is an uncalibrated Multi-Layer Local AI Signal Score (0–100, Zero-Cost Offline Engine), NOT a calibrated probability of AI authorship.',
+      'Neural LM token-level perplexity is intentionally omitted because true next-token log-probabilities require a local white-box language model (never fabricated or guessed via prompt). Local character-trigram surprisal and LZ77 compression ratio are reported transparently as statistical proxies.',
       'AI signal analysis must NEVER be used as the sole basis for academic misconduct sanctions. Formal ESL, Vietnamese academic writing, grammar-edited text, and standardized methodology prose can elevate uniformity scores.',
-      'This engine cannot reliably identify which specific LLM model (e.g., GPT vs Gemini vs Claude) generated a passage.',
+      'This engine runs 100% locally at $0 API cost without calling Gemini or any paid LLM detector.',
     ],
   };
 }

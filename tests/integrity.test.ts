@@ -217,7 +217,7 @@ test('10. Scientific Benchmark Suite achieves 100% PASS on all 12 Plagiarism cat
   assert.equal(bench.plagiarismOverall.fpr, 0, `Plagiarism FPR should be 0%, got ${bench.plagiarismOverall.fpr}`);
   assert.ok(bench.aiSignalOverall.f1Score >= 85, `AI Signal F1 too low: ${bench.aiSignalOverall.f1Score}`);
   assert.equal(bench.aiSignalOverall.fpr, 0, `AI Signal FPR should be 0%, got ${bench.aiSignalOverall.fpr}`);
-  assert.equal(bench.qualityGates.length, 14);
+  assert.equal(bench.qualityGates.length, 16);
   assert.equal(bench.qualityGates.filter((g) => g.status === 'FAIL').length, 0);
 
   // Verify exact ROC-AUC math sanity
